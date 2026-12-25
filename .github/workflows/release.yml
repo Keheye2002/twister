@@ -5,12 +5,23 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach assets to (e.g. v1.0.0)"
+        required: false
+        default: "v1.0.0"
+      skip_desktop:
+        description: "Skip desktop Tauri builds (only build Android APK & headless servers)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build-desktop-tauri:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_desktop) }}
     strategy:
       fail-fast: false
       matrix:
@@ -59,8 +70,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/twister-app
-          tagName: ${{ github.ref_name }}
-          releaseName: "Twister ${{ github.ref_name }}"
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: "Twister ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           releaseBody: "Twister 跨端局域网超低延迟直播软件（Rust + Tauri v2）全平台安装包。"
           releaseDraft: true
           prerelease: false
@@ -117,15 +128,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
-      - name: Install Android NDK
+
+      - name: Configure pre-installed Android SDK & NDK
         run: |
-          sdkmanager "ndk;27.0.12077973"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR=$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n 1)
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using ANDROID_HOME=$SDK_DIR and NDK_HOME=$NDK_DIR"
+
       - uses: pnpm/action-setup@v4
         with:
           version: 11
@@ -137,15 +155,59 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - name: Build Android APK
+
+      - name: Build Android ARM64 APK
         working-directory: apps/twister-app
         run: |
           pnpm install
           pnpm build
           pnpm tauri android init
+          python3 - src-tauri/gen/android/app/src/main/AndroidManifest.xml <<'PY'
+          import sys, pathlib
+          p = pathlib.Path(sys.argv[1])
+          xml = p.read_text(encoding="utf-8")
+          for perm in [
+              '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
+              '<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
+              '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+          ]:
+              if perm not in xml:
+                  xml = xml.replace("<application", f"    {perm}\n    <application", 1)
+          if 'android:usesCleartextTraffic' not in xml:
+              xml = xml.replace("<application", '<application\n        android:usesCleartextTraffic="true"', 1)
+          p.write_text(xml, encoding="utf-8")
+          PY
           pnpm tauri android build --apk --target aarch64
+          APK_SRC=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Built APK: $APK_SRC"
+          cp "$APK_SRC" ../../Twister_android_arm64.apk
+
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: twister-android-aarch64-apk
-          path: apps/twister-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
+          name: twister-android-arm64-apk
+          path: Twister_android_arm64.apk
+
+  attach-extra-assets:
+    needs: [build-desktop-tauri, build-headless-server, build-android-apk]
+    if: ${{ always() && (needs.build-headless-server.result == 'success' || needs.build-android-apk.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download extra release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-extras
+          merge-multiple: true
+
+      - name: Attach headless servers & Android APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          ls -la release-extras
+          # Find existing release (including draft) for this tag
+          REL_ID=$(gh api "repos/${{ github.repository }}/releases" --jq ".[] | select(.tag_name == \"${TAG_NAME}\") | .id" | head -n 1)
+          if [ -z "$REL_ID" ]; then
+            gh release create "$TAG_NAME" --title "Twister $TAG_NAME" --draft --notes "Twister 跨端局域网超低延迟直播软件（Rust + Tauri v2）全平台安装包。"
+          fi
+          gh release upload "$TAG_NAME" release-extras/* --clobber
