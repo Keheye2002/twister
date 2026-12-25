@@ -32,6 +32,11 @@ export async function getDiscoveredHosts(): Promise<DiscoveredHost[]> {
   return invoke<DiscoveredHost[]>("get_discovered_hosts");
 }
 
+export async function refreshLanDiscovery(): Promise<DiscoveredHost[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<DiscoveredHost[]>("refresh_lan_discovery");
+}
+
 export async function onLanHostsUpdated(
   cb: (hosts: DiscoveredHost[]) => void
 ): Promise<UnlistenFn> {

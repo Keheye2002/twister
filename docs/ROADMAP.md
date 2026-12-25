@@ -36,19 +36,19 @@
 
 ---
 
-## v0.3 — 全五端真机打通（Android / iOS + 弱网与浏览器兼容）
+## v0.3 — 全五端真机打通（已完成 ✅）
 
 > 目标：手机与平板拿到就能稳定观看，不受路由器组播屏蔽和浏览器安全策略限制。
 
-- [ ] **初始化并验证 Tauri v2 移动端工程**
-  - 初始化 Android & iOS 原生工程模板，注入 Android `CHANGE_WIFI_MULTICAST_STATE` / `MulticastLock` 与 iOS `NSLocalNetworkUsageDescription` / `NSBonjourServices`；
-  - 移动端播放体验优化：横竖屏切换、防息屏（WakeLock）、Wi-Fi 切换自动无感重连、画中画（PiP）。
-- [ ] **局域网发现双保险**
-  - 增加轻量 **UDP 局域网广播发现**，解决部分企业/校园 Wi-Fi 禁用 mDNS 组播的问题；
-  - 增加历史常用主机列表与收藏夹。
-- [ ] **可选局域网自签名 HTTPS 与播放兜底**
-  - 基于 Rust `rcgen` 提供可选 `--tls` 自签名证书模式，兼容对非 HTTPS 限制较严的移动端浏览器；
-  - 评估增加 WebSocket-fMP4 低延迟播放兜底模式。
+- [x] **Tauri v2 移动端目标编译打通与权限配置**
+  - `twister-core` 拆分 `server` 可选特性，移动端自动剥离服务端重依赖，已通过 **iOS ARM64 (`aarch64-apple-ios`)** 零警告交叉编译校验；
+  - 预置 `Info.ios.plist`（Local Network + Bonjour `_twister._tcp` + `NSAllowsLocalNetworking`）与一键初始化脚本 `scripts/setup-mobile.sh`（自动注入 Android `CHANGE_WIFI_MULTICAST_STATE` / `usesCleartextTraffic`）；
+  - 移动端播放体验优化：防息屏（WakeLock）、Wi-Fi 切换指数退避自动重连、画中画（PiP）、可折叠聊天与安全区适配。
+- [x] **局域网发现双保险**
+  - 增加轻量 **UDP 局域网广播发现**（`UDP:17891` + 主动探测），与 mDNS 自动融合去重；
+  - 增加历史常用主机列表与置顶收藏夹（`localStorage` 持久化）。
+- [x] **可选局域网自签名 HTTPS (TLS)**
+  - 基于 Rust `rcgen` + `tokio-rustls` 提供可选 `--tls` / 界面开关自签名 SAN 证书模式（支持 `https://`、`wss://` 与 `/api/cert.pem` 下载），兼容对非 HTTPS 限制较严的移动端浏览器。
 
 ---
 

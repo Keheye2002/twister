@@ -10,19 +10,26 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use serde::Deserialize;
 use tokio::sync::{oneshot, Mutex};
+use tokio_rustls::TlsAcceptor;
+use tower::Service;
 use tower_http::cors::CorsLayer;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use twister_protocol::{
     RoomInfo, ServerStatus, VerifyPasswordRequest, VerifyPasswordResponse, WsClientCommand,
     WsServerEvent, DEFAULT_PORT, DEFAULT_ROOM_ID,
 };
 
+use crate::discovery::UdpBeaconBroadcaster;
 use crate::mdns::MdnsBroadcaster;
 use crate::network::{detect_lan_ips, local_hostname};
 use crate::room::RoomState;
 use crate::sfu::SfuEngine;
+use crate::tls::generate_lan_tls;
 use crate::web_embed::EMBEDDED_PLAYER_HTML;
 
 #[derive(Debug, Clone)]
@@ -32,6 +39,7 @@ pub struct ServerConfig {
     pub room_title: String,
     pub password: Option<String>,
     pub enable_mdns: bool,
+    pub enable_tls: bool,
 }
 
 impl Default for ServerConfig {
@@ -42,6 +50,7 @@ impl Default for ServerConfig {
             room_title: format!("{} 的局域网直播", local_hostname()),
             password: None,
             enable_mdns: true,
+            enable_tls: false,
         }
     }
 }
@@ -52,6 +61,8 @@ struct AppState {
     lan_ips: Vec<String>,
     primary_url: String,
     port: u16,
+    tls_enabled: bool,
+    cert_pem: Option<String>,
 }
 
 /// Running Twister server handle (can be embedded in Desktop App or run standalone).
@@ -59,9 +70,12 @@ pub struct TwisterServer {
     port: u16,
     lan_ips: Vec<String>,
     primary_url: String,
+    tls_enabled: bool,
+    scheme: String,
     room: Arc<RoomState>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     mdns: Mutex<Option<MdnsBroadcaster>>,
+    udp_beacon: Mutex<Option<UdpBeaconBroadcaster>>,
     bg_sync_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -77,8 +91,15 @@ impl TwisterServer {
             .await
             .with_context(|| format!("failed to bind Twister HTTP server on {}", bind_addr))?;
         let actual_port = listener.local_addr()?.port();
-        let primary_url = format!("http://{}:{}", primary_ip, actual_port);
+        let scheme = if config.enable_tls { "https" } else { "http" }.to_string();
+        let primary_url = format!("{}://{}:{}", scheme, primary_ip, actual_port);
         let host_name = local_hostname();
+
+        let tls_bundle = if config.enable_tls {
+            Some(generate_lan_tls(&host_name, &lan_ip_addrs)?)
+        } else {
+            None
+        };
 
         let room = RoomState::new(
             config.room_id.clone(),
@@ -94,6 +115,7 @@ impl TwisterServer {
                 &host_name,
                 primary_ip,
                 actual_port,
+                &scheme,
                 &config.room_id,
                 &config.room_title,
                 room.has_password(),
@@ -110,17 +132,44 @@ impl TwisterServer {
             None
         };
 
+        let udp_beacon = if config.enable_mdns {
+            match UdpBeaconBroadcaster::start(
+                host_name.clone(),
+                primary_ip,
+                actual_port,
+                scheme.clone(),
+                config.room_id.clone(),
+                config.room_title.clone(),
+                room.has_password(),
+                false,
+                0,
+            )
+            .await
+            {
+                Ok(b) => Some(b),
+                Err(err) => {
+                    warn!(error = %err, "UDP LAN beacon disabled (non-fatal)");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let app_state = AppState {
             room: Arc::clone(&room),
             lan_ips: lan_ips.clone(),
             primary_url: primary_url.clone(),
             port: actual_port,
+            tls_enabled: config.enable_tls,
+            cert_pem: tls_bundle.as_ref().map(|b| b.cert_pem.clone()),
         };
 
         let app = Router::new()
             .route("/", get(serve_embedded_player))
             .route("/api/health", get(api_health))
             .route("/api/info", get(api_info))
+            .route("/api/cert.pem", get(api_cert_pem))
             .route("/api/rooms", get(api_rooms))
             .route("/api/rooms/{id}/verify", post(api_verify_password))
             .route("/api/rooms/{id}/whip", post(api_whip_publish))
@@ -131,24 +180,67 @@ impl TwisterServer {
             .layer(CorsLayer::permissive())
             .with_state(app_state);
 
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-        tokio::spawn(async move {
-            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
+        if let Some(bundle) = tls_bundle {
+            let acceptor = TlsAcceptor::from(bundle.server_config);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => {
+                            break;
+                        }
+                        accept_res = listener.accept() => {
+                            let Ok((tcp_stream, _remote_addr)) = accept_res else {
+                                break;
+                            };
+                            let acceptor = acceptor.clone();
+                            let app_clone = app.clone();
+                            tokio::spawn(async move {
+                                match acceptor.accept(tcp_stream).await {
+                                    Ok(tls_stream) => {
+                                        let io = TokioIo::new(tls_stream);
+                                        let svc = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
+                                            let mut router = app_clone.clone();
+                                            async move { router.call(req).await }
+                                        });
+                                        if let Err(err) = AutoConnBuilder::new(TokioExecutor::new())
+                                            .serve_connection_with_upgrades(io, svc)
+                                            .await
+                                        {
+                                            debug!(error = %err, "TLS connection closed");
+                                        }
+                                    }
+                                    Err(err) => {
+                                        debug!(error = %err, "TLS handshake failed");
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
             });
-            if let Err(err) = server.await {
-                warn!(error = %err, "Twister HTTP server exited with error");
-            }
-        });
+        } else {
+            tokio::spawn(async move {
+                let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                });
+                if let Err(err) = server.await {
+                    warn!(error = %err, "Twister HTTP server exited with error");
+                }
+            });
+        }
 
         let server = Arc::new(Self {
             port: actual_port,
             lan_ips,
             primary_url: primary_url.clone(),
+            tls_enabled: config.enable_tls,
+            scheme: scheme.clone(),
             room: Arc::clone(&room),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             mdns: Mutex::new(mdns),
+            udp_beacon: Mutex::new(udp_beacon),
             bg_sync_task: Mutex::new(None),
         });
 
@@ -182,16 +274,27 @@ impl TwisterServer {
                     last_live = is_live;
                     last_viewers = stats.viewer_count;
 
+                    let info = srv.room.info().await;
                     if let Some(mdns_ref) = srv.mdns.lock().await.as_ref() {
-                        let info = srv.room.info().await;
                         mdns_ref.update_metadata(
                             &info.host_name,
+                            &srv.scheme,
                             &info.id,
                             &info.title,
                             info.has_password,
                             info.is_live,
                             info.viewer_count,
                         );
+                    }
+                    if let Some(udp_ref) = srv.udp_beacon.lock().await.as_ref() {
+                        udp_ref
+                            .update_metadata(
+                                &info.title,
+                                info.has_password,
+                                info.is_live,
+                                info.viewer_count,
+                            )
+                            .await;
                     }
                 }
             }
@@ -243,6 +346,7 @@ impl TwisterServer {
             local_rtp_video_port: self.local_rtp_video_port(),
             local_rtp_audio_port: self.local_rtp_audio_port(),
             stats: self.room.sfu.snapshot_stats().await,
+            tls_enabled: self.tls_enabled,
             host_token: None,
         }
     }
@@ -262,6 +366,9 @@ impl TwisterServer {
         }
         if let Some(mdns) = self.mdns.lock().await.take() {
             mdns.shutdown();
+        }
+        if let Some(udp) = self.udp_beacon.lock().await.take() {
+            udp.shutdown();
         }
         self.room.sfu.shutdown().await;
         info!("Twister server stopped cleanly");
@@ -302,8 +409,30 @@ async fn api_info(State(state): State<AppState>) -> Json<ServerStatus> {
         local_rtp_video_port: state.room.sfu.local_rtp_video_port(),
         local_rtp_audio_port: state.room.sfu.local_rtp_audio_port(),
         stats: state.room.sfu.snapshot_stats().await,
+        tls_enabled: state.tls_enabled,
         host_token: None,
     })
+}
+
+async fn api_cert_pem(State(state): State<AppState>) -> Response {
+    match &state.cert_pem {
+        Some(pem) => (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/x-pem-file".to_string(),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"twister-lan-cert.pem\"".to_string(),
+                ),
+            ],
+            pem.clone(),
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "TLS is not enabled on this server").into_response(),
+    }
 }
 
 async fn api_rooms(State(state): State<AppState>) -> Json<Vec<RoomInfo>> {

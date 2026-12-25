@@ -25,9 +25,13 @@ struct Cli {
     #[arg(long)]
     password: Option<String>,
 
-    /// 禁用 mDNS 局域网自动发现广播
+    /// 禁用 mDNS 与 UDP 广播局域网自动发现
     #[arg(long, default_value_t = false)]
     no_mdns: bool,
+
+    /// 启用局域网自签名 HTTPS (TLS)，兼容严格模式手机浏览器
+    #[arg(long, default_value_t = false)]
+    tls: bool,
 
     /// 列出本机可用的采集源后退出
     #[arg(long, default_value_t = false)]
@@ -95,6 +99,7 @@ async fn main() -> Result<()> {
         room_title: room_title.clone(),
         password: cli.password,
         enable_mdns: !cli.no_mdns,
+        enable_tls: cli.tls,
     })
     .await?;
 
@@ -137,13 +142,24 @@ async fn main() -> Result<()> {
     }
 
     let status = server.status().await;
+    let scheme = if cli.tls { "https" } else { "http" };
     println!("\n============================================================");
     println!("  Twister 局域网直播服务端已启动");
     println!("  房间名称 : {}", status.room.title);
     println!("  局域网观看: {}", status.primary_url);
-    println!("  本机观看 : http://127.0.0.1:{}", status.port);
+    println!("  本机观看 : {}://127.0.0.1:{}", scheme, status.port);
     println!("  OBS WHIP : {}", status.room.whip_url);
-    println!("  mDNS 广播: {}", if cli.no_mdns { "已关闭" } else { "_twister._tcp.local." });
+    println!(
+        "  局域网发现: {}",
+        if cli.no_mdns {
+            "已关闭"
+        } else {
+            "mDNS (_twister._tcp.local.) + UDP 广播 (17891)"
+        }
+    );
+    if cli.tls {
+        println!("  TLS 证书 : {}/api/cert.pem (自签名 HTTPS)", status.primary_url);
+    }
     println!("============================================================\n");
 
     if let Ok(code) = QrCode::new(status.primary_url.as_bytes()) {

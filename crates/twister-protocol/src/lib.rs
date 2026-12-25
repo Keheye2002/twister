@@ -6,6 +6,9 @@ pub const MDNS_SERVICE_TYPE: &str = "_twister._tcp.local.";
 /// Default HTTP / WebSocket / WHIP / WHEP port.
 pub const DEFAULT_PORT: u16 = 17890;
 
+/// UDP broadcast discovery port (fallback when routers block mDNS multicast).
+pub const UDP_DISCOVERY_PORT: u16 = 17891;
+
 /// Default room identifier for single-room one-click hosting.
 pub const DEFAULT_ROOM_ID: &str = "live";
 
@@ -30,7 +33,7 @@ pub struct RoomInfo {
     pub ws_url: String,
 }
 
-/// A Twister host discovered on the local area network via mDNS.
+/// A Twister host discovered on the local area network via mDNS or UDP broadcast.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredHost {
@@ -38,6 +41,10 @@ pub struct DiscoveredHost {
     pub host_name: String,
     pub ip: String,
     pub port: u16,
+    #[serde(default = "default_scheme")]
+    pub scheme: String,
+    #[serde(default = "default_source")]
+    pub source: String,
     pub base_url: String,
     pub room_id: String,
     pub room_title: String,
@@ -45,6 +52,14 @@ pub struct DiscoveredHost {
     pub is_live: bool,
     pub viewer_count: usize,
     pub last_seen_ms: i64,
+}
+
+fn default_scheme() -> String {
+    "http".to_string()
+}
+
+fn default_source() -> String {
+    "mdns".to_string()
 }
 
 /// Live server status returned by `/api/info` and Tauri host commands.
@@ -59,6 +74,8 @@ pub struct ServerStatus {
     pub local_rtp_video_port: u16,
     pub local_rtp_audio_port: u16,
     pub stats: StreamStats,
+    #[serde(default)]
+    pub tls_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_token: Option<String>,
 }
@@ -203,5 +220,7 @@ pub struct StartHostRequest {
     pub port: u16,
     pub room_title: String,
     pub password: Option<String>,
+    #[serde(default)]
+    pub enable_tls: bool,
     pub capture: Option<CaptureConfig>,
 }

@@ -40,6 +40,7 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
   const [bitrateKbps, setBitrateKbps] = useState(8000);
   const [preferHardware, setPreferHardware] = useState(true);
   const [captureSystemAudio, setCaptureSystemAudio] = useState(true);
+  const [enableTls, setEnableTls] = useState(false);
 
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [qrSvg, setQrSvg] = useState<string>("");
@@ -57,7 +58,8 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
     const player = new WhepPlayer();
     previewPlayerRef.current = player;
     setPreviewState("connecting");
-    const localWhep = `http://127.0.0.1:${st.port}/api/rooms/${st.room.id}/whep`;
+    const scheme = st.tlsEnabled ? "https" : "http";
+    const localWhep = `${scheme}://127.0.0.1:${st.port}/api/rooms/${st.room.id}/whep`;
     player.connect(localWhep, st.hostToken ?? null, {
       onStream: (stream) => {
         if (previewVideoRef.current) {
@@ -144,6 +146,7 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
         port,
         roomTitle,
         password: password.trim() ? password.trim() : null,
+        enableTls,
         capture: selectedSource
           ? {
               sourceId: selectedSource.id,
@@ -253,6 +256,16 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
               />
             </label>
           </div>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              disabled={!!status?.running}
+              checked={enableTls}
+              onChange={(e) => setEnableTls(e.target.checked)}
+            />
+            <span>启用局域网 HTTPS（自签名证书，兼容严格模式手机浏览器）</span>
+          </label>
 
           <label className="field">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -462,7 +475,10 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
                     <button
                       className="btn primary sm"
                       onClick={() =>
-                        onWatchSelf(`http://127.0.0.1:${status.port}`, status.room.id)
+                        onWatchSelf(
+                          `${status.tlsEnabled ? "https" : "http"}://127.0.0.1:${status.port}`,
+                          status.room.id
+                        )
                       }
                     >
                       在本机观看室打开（含弹幕）

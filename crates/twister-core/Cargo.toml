@@ -4,21 +4,47 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["server"]
+server = [
+    "dep:axum",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:rcgen",
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:uuid",
+    "dep:webrtc",
+]
+
 [dependencies]
 anyhow = { workspace = true }
-axum = { workspace = true }
-bytes = { workspace = true }
 chrono = { workspace = true }
-futures-util = { workspace = true }
 hostname = { workspace = true }
 if-addrs = { workspace = true }
 mdns-sd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tower-http = { workspace = true }
 tracing = { workspace = true }
 twister-protocol = { path = "../twister-protocol" }
-uuid = { workspace = true }
-webrtc = { workspace = true }
+
+# Server-only dependencies (excluded from mobile viewer builds for small APK/IPA size)
+axum = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+tower-http = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+webrtc = { workspace = true, optional = true }

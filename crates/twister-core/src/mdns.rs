@@ -21,10 +21,12 @@ pub struct MdnsBroadcaster {
 }
 
 impl MdnsBroadcaster {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         host_name: &str,
         lan_ip: Ipv4Addr,
         port: u16,
+        scheme: &str,
         room_id: &str,
         room_title: &str,
         has_password: bool,
@@ -48,6 +50,7 @@ impl MdnsBroadcaster {
 
         let properties = build_txt_properties(
             host_name,
+            scheme,
             room_id,
             room_title,
             has_password,
@@ -88,9 +91,11 @@ impl MdnsBroadcaster {
     }
 
     /// Re-register TXT metadata when live status, room title, or viewer count changes.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_metadata(
         &self,
         host_name: &str,
+        scheme: &str,
         room_id: &str,
         room_title: &str,
         has_password: bool,
@@ -99,6 +104,7 @@ impl MdnsBroadcaster {
     ) {
         let properties = build_txt_properties(
             host_name,
+            scheme,
             room_id,
             room_title,
             has_password,
@@ -133,6 +139,7 @@ impl MdnsBroadcaster {
 
 fn build_txt_properties(
     host_name: &str,
+    scheme: &str,
     room_id: &str,
     room_title: &str,
     has_password: bool,
@@ -141,6 +148,7 @@ fn build_txt_properties(
 ) -> HashMap<String, String> {
     let mut map = HashMap::new();
     map.insert("host".to_string(), host_name.to_string());
+    map.insert("scheme".to_string(), scheme.to_string());
     map.insert("room_id".to_string(), room_id.to_string());
     map.insert("title".to_string(), room_title.to_string());
     map.insert(
@@ -214,12 +222,20 @@ impl MdnsScanner {
                                         .and_then(|v| v.parse::<usize>().ok())
                                         .unwrap_or(0);
 
+                                    let scheme = props
+                                        .get_property_val_str("scheme")
+                                        .filter(|s| *s == "https" || *s == "http")
+                                        .unwrap_or("http")
+                                        .to_string();
+
                                     let discovered = DiscoveredHost {
                                         instance_name: fullname.clone(),
                                         host_name,
                                         ip: ip.to_string(),
                                         port,
-                                        base_url: format!("http://{}:{}", ip, port),
+                                        scheme: scheme.clone(),
+                                        source: "mdns".to_string(),
+                                        base_url: format!("{}://{}:{}", scheme, ip, port),
                                         room_id,
                                         room_title,
                                         has_password,

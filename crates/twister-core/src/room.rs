@@ -102,7 +102,11 @@ impl RoomState {
         let meta = self.meta.read().await;
         let viewer_count = self.sfu.viewer_count().await;
         let is_live = self.sfu.is_live();
-        let ws_base = self.base_url.replacen("http://", "ws://", 1);
+        let ws_base = if self.base_url.starts_with("https://") {
+            self.base_url.replacen("https://", "wss://", 1)
+        } else {
+            self.base_url.replacen("http://", "ws://", 1)
+        };
 
         RoomInfo {
             id: self.id.clone(),

@@ -1,3 +1,4 @@
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::Arc;
 
 use qrcode::render::svg;
@@ -5,8 +6,10 @@ use qrcode::QrCode;
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 use tokio::sync::Mutex;
-use tracing::{info, warn};
-use twister_core::{detect_lan_ips, local_hostname, MdnsScanner};
+use tracing::warn;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tracing::info;
+use twister_core::{detect_lan_ips, local_hostname, LanDiscoveryScanner};
 use twister_protocol::{
     AudioDeviceInfo, CaptureSourceInfo, DiscoveredHost, ServerStatus, StartHostRequest,
 };
@@ -37,7 +40,7 @@ pub struct PlatformCapabilities {
 }
 
 struct AppState {
-    scanner: Mutex<Option<MdnsScanner>>,
+    scanner: Mutex<Option<LanDiscoveryScanner>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     server: Mutex<Option<Arc<TwisterServer>>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -78,6 +81,18 @@ async fn get_platform_capabilities() -> PlatformCapabilities {
 async fn get_discovered_hosts(state: State<'_, AppState>) -> Result<Vec<DiscoveredHost>, String> {
     let guard = state.scanner.lock().await;
     if let Some(scanner) = guard.as_ref() {
+        Ok(scanner.list_hosts().await)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+async fn refresh_lan_discovery(state: State<'_, AppState>) -> Result<Vec<DiscoveredHost>, String> {
+    let guard = state.scanner.lock().await;
+    if let Some(scanner) = guard.as_ref() {
+        scanner.trigger_probe().await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         Ok(scanner.list_hosts().await)
     } else {
         Ok(Vec::new())
@@ -146,6 +161,7 @@ async fn start_hosting(
             },
             password: req.password,
             enable_mdns: true,
+            enable_tls: req.enable_tls,
         })
         .await
         .map_err(|e| format!("启动服务端失败: {}", e))?;
@@ -325,7 +341,7 @@ pub fn run() {
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                match MdnsScanner::start() {
+                match LanDiscoveryScanner::start() {
                     Ok(scanner) => {
                         let mut rx = scanner.subscribe();
                         {
@@ -337,7 +353,7 @@ pub fn run() {
                         }
                     }
                     Err(err) => {
-                        warn!(error = %err, "failed to start mDNS LAN scanner");
+                        warn!(error = %err, "failed to start unified LAN discovery scanner");
                     }
                 }
             });
@@ -364,6 +380,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_platform_capabilities,
             get_discovered_hosts,
+            refresh_lan_discovery,
             list_capture_sources,
             list_audio_devices,
             generate_qr_svg,

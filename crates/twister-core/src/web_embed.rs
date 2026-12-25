@@ -318,7 +318,8 @@ pub const EMBEDDED_PLAYER_HTML: &str = r#"<!DOCTYPE html>
           statusOverlay.classList.add('hidden');
         } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
           statusOverlay.classList.remove('hidden');
-          statusText.textContent = '连接已断开，点击重连或等待主播推流';
+          statusText.textContent = '连接已断开，2 秒后自动重连...';
+          setTimeout(() => { if (!pc || pc.connectionState !== 'connected') connectWhep(); }, 2000);
         }
       };
 

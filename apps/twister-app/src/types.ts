@@ -30,6 +30,8 @@ export interface DiscoveredHost {
   hostName: string;
   ip: string;
   port: number;
+  scheme?: string;
+  source?: string;
   baseUrl: string;
   roomId: string;
   roomTitle: string;
@@ -37,6 +39,14 @@ export interface DiscoveredHost {
   isLive: boolean;
   viewerCount: number;
   lastSeenMs: number;
+}
+
+export interface SavedHost {
+  baseUrl: string;
+  roomId: string;
+  label: string;
+  starred: boolean;
+  lastUsedMs: number;
 }
 
 export interface StreamStats {
@@ -58,6 +68,7 @@ export interface ServerStatus {
   localRtpVideoPort: number;
   localRtpAudioPort: number;
   stats: StreamStats;
+  tlsEnabled?: boolean;
   hostToken?: string | null;
 }
 
@@ -91,6 +102,7 @@ export interface StartHostRequest {
   port: number;
   roomTitle: string;
   password: string | null;
+  enableTls?: boolean;
   capture: CaptureConfig | null;
 }
 

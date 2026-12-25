@@ -6,6 +6,7 @@ import {
   getDiscoveredHosts,
   getPlatformCapabilities,
   onLanHostsUpdated,
+  refreshLanDiscovery,
 } from "./lib/tauri";
 import type { DiscoveredHost, PlatformCapabilities } from "./types";
 
@@ -82,7 +83,7 @@ export function App() {
         {tab === "lobby" && (
           <LobbyView
             hosts={hosts}
-            onRefresh={() => getDiscoveredHosts().then(setHosts)}
+            onRefresh={() => refreshLanDiscovery().then(setHosts)}
             onJoinUrl={openWatch}
             canHost={caps.isDesktop}
             onOpenHost={() => setTab("host")}

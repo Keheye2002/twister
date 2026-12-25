@@ -23,6 +23,7 @@ async fn server_starts_accepts_rtp_and_negotiates_whep() {
         room_title: "测试直播间".to_string(),
         password: Some("1234".to_string()),
         enable_mdns: false,
+        enable_tls: false,
     })
     .await
     .expect("server start");
@@ -151,5 +152,39 @@ async fn server_starts_accepts_rtp_and_negotiates_whep() {
     assert_eq!(server.room().sfu.viewer_count().await, 0);
 
     let _ = client_pc.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_supports_self_signed_tls_and_udp_beacon_discovery() {
+    use twister_core::LanDiscoveryScanner;
+
+    let scanner = LanDiscoveryScanner::start().expect("start unified scanner");
+    let server = TwisterServer::start(ServerConfig {
+        port: 0,
+        room_id: "live".to_string(),
+        room_title: "TLS 局域网测试".to_string(),
+        password: None,
+        enable_mdns: true,
+        enable_tls: true,
+    })
+    .await
+    .expect("start tls server");
+
+    let status = server.status().await;
+    assert!(status.tls_enabled);
+    assert!(status.primary_url.starts_with("https://"));
+    assert!(status.room.ws_url.starts_with("wss://"));
+
+    scanner.trigger_probe().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let discovered = scanner.list_hosts().await;
+    assert!(
+        discovered.iter().any(|h| h.port == status.port),
+        "expected scanner to discover server on port {}, got {:?}",
+        status.port,
+        discovered
+    );
+
     server.shutdown().await;
 }

@@ -26,9 +26,12 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
 
   const [connState, setConnState] = useState("初始化中");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [reconnectingIn, setReconnectingIn] = useState<number | null>(null);
   const [metrics, setMetrics] = useState<PlaybackMetrics | null>(null);
   const [muted, setMuted] = useState(true);
   const [danmakuOn, setDanmakuOn] = useState(true);
+  const [showChat, setShowChat] = useState(true);
+  const [wakeLocked, setWakeLocked] = useState(false);
   const [floating, setFloating] = useState<FloatingDanmaku[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [nick, setNick] = useState("局域网观众");
@@ -40,20 +43,69 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
   const playerRef = useRef<WhepPlayer | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const retryAttemptRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
+  const wsRetryTimerRef = useRef<number | null>(null);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const unmountedRef = useRef(false);
+  const activeRoomIdRef = useRef(roomId);
+  const activeTokenRef = useRef<string | null>(null);
 
   const cleanBase = baseUrl.replace(/\/$/, "");
 
+  // Keep mobile / tablet screen awake while watching
   useEffect(() => {
-    let cancelled = false;
+    let active = true;
+    const requestWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
+        };
+        if (nav.wakeLock && document.visibilityState === "visible") {
+          const lock = await nav.wakeLock.request("screen");
+          if (active) {
+            wakeLockRef.current = lock;
+            setWakeLocked(true);
+          } else {
+            await lock.release();
+          }
+        }
+      } catch {
+        setWakeLocked(false);
+      }
+    };
+
+    requestWakeLock();
+    const onVis = () => {
+      if (document.visibilityState === "visible") {
+        requestWakeLock();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", onVis);
+      wakeLockRef.current?.release().catch(() => {});
+      wakeLockRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    retryAttemptRef.current = 0;
     setErrorMsg(null);
+    setReconnectingIn(null);
+
     fetch(`${cleanBase}/api/info`)
       .then((r) => {
         if (!r.ok) throw new Error(`无法连接主机 (${r.status})`);
         return r.json() as Promise<ServerStatus>;
       })
       .then((info) => {
-        if (cancelled) return;
+        if (unmountedRef.current) return;
         setRoom(info.room);
+        activeRoomIdRef.current = info.room.id;
         if (info.room.hasPassword) {
           setNeedsAuth(true);
         } else {
@@ -61,11 +113,12 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
         }
       })
       .catch((e) => {
-        if (!cancelled) setErrorMsg(e instanceof Error ? e.message : String(e));
+        if (!unmountedRef.current) setErrorMsg(e instanceof Error ? e.message : String(e));
       });
 
     return () => {
-      cancelled = true;
+      unmountedRef.current = true;
+      clearTimers();
       playerRef.current?.disconnect();
       wsRef.current?.close();
     };
@@ -75,12 +128,45 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length]);
 
+  const clearTimers = () => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    if (wsRetryTimerRef.current !== null) {
+      window.clearTimeout(wsRetryTimerRef.current);
+      wsRetryTimerRef.current = null;
+    }
+  };
+
+  const scheduleWhepReconnect = () => {
+    if (unmountedRef.current || retryTimerRef.current !== null) return;
+    const delays = [1500, 3000, 5000];
+    const delayMs = delays[Math.min(retryAttemptRef.current, delays.length - 1)];
+    retryAttemptRef.current += 1;
+    setReconnectingIn(Math.ceil(delayMs / 1000));
+
+    retryTimerRef.current = window.setTimeout(() => {
+      retryTimerRef.current = null;
+      if (!unmountedRef.current) {
+        connectWhep(activeRoomIdRef.current, activeTokenRef.current);
+      }
+    }, delayMs);
+  };
+
   const startSession = (rid: string, authTok: string | null) => {
+    activeRoomIdRef.current = rid;
+    activeTokenRef.current = authTok;
     connectWs(rid, authTok);
     connectWhep(rid, authTok);
   };
 
   const connectWhep = (rid: string, authTok: string | null) => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    setReconnectingIn(null);
     setErrorMsg(null);
     setConnState("连接中");
     playerRef.current?.disconnect();
@@ -94,9 +180,21 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
           videoRef.current.play().catch(() => {});
         }
       },
-      onStateChange: (s) => setConnState(s),
+      onStateChange: (s) => {
+        setConnState(s);
+        if (s === "connected") {
+          retryAttemptRef.current = 0;
+          setReconnectingIn(null);
+          setErrorMsg(null);
+        } else if (s === "failed" || s === "disconnected") {
+          scheduleWhepReconnect();
+        }
+      },
       onMetrics: (m) => setMetrics(m),
-      onError: (msg) => setErrorMsg(msg),
+      onError: (msg) => {
+        setErrorMsg(msg);
+        scheduleWhepReconnect();
+      },
     });
   };
 
@@ -106,6 +204,15 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
     const q = authTok ? `?token=${encodeURIComponent(authTok)}` : "";
     const ws = new WebSocket(`${wsBase}/ws/rooms/${rid}${q}`);
     wsRef.current = ws;
+
+    ws.onclose = () => {
+      if (unmountedRef.current) return;
+      wsRetryTimerRef.current = window.setTimeout(() => {
+        if (!unmountedRef.current) {
+          connectWs(rid, authTok);
+        }
+      }, 3000);
+    };
 
     ws.onmessage = (ev) => {
       try {
@@ -184,6 +291,18 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
     }
   };
 
+  const togglePiP = async () => {
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if (videoRef.current && "requestPictureInPicture" in videoRef.current) {
+        await videoRef.current.requestPictureInPicture();
+      }
+    } catch {
+      // PiP may be unsupported on current WebView
+    }
+  };
+
   const toggleFullscreen = () => {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
@@ -192,18 +311,20 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
     }
   };
 
+  const canPiP = typeof document !== "undefined" && !!document.pictureInPictureEnabled;
+
   return (
     <div className="watch-layout">
       <div className="watch-topbar">
         <div className="watch-left">
           <button className="btn sm" onClick={onBack}>
-            ← 返回大厅
+            ← 大厅
           </button>
           <span className={`live-pill ${room?.isLive ? "on" : ""}`}>
             <span className="dot" />
             {room?.isLive ? "LIVE" : "待开播"}
           </span>
-          <strong>{room?.title || cleanBase}</strong>
+          <strong className="watch-title-text">{room?.title || cleanBase}</strong>
         </div>
         <div className="watch-stats">
           {metrics && metrics.width > 0 && (
@@ -215,11 +336,12 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
           {metrics?.rttMs !== null && metrics?.rttMs !== undefined && (
             <span className="pill ok">RTT {metrics.rttMs}ms</span>
           )}
+          {wakeLocked && <span className="pill">常亮</span>}
           <span className="pill">{room?.viewerCount ?? 0} 人在线</span>
         </div>
       </div>
 
-      <div className="watch-body">
+      <div className={`watch-body ${showChat ? "" : "no-chat"}`}>
         <div className="watch-stage" ref={stageRef}>
           <video
             ref={videoRef}
@@ -265,25 +387,39 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
 
           {!needsAuth && (errorMsg || connState !== "connected") && (
             <div className="stage-overlay subtle">
-              <div>{errorMsg || `状态: ${connState}`}</div>
+              <div>
+                {errorMsg || `状态: ${connState}`}
+                {reconnectingIn !== null ? ` · ${reconnectingIn}s 后自动重连...` : ""}
+              </div>
               <button
                 className="btn primary sm"
-                onClick={() => connectWhep(room?.id || roomId, token)}
+                onClick={() => {
+                  retryAttemptRef.current = 0;
+                  connectWhep(room?.id || roomId, token);
+                }}
               >
-                重新连接
+                立即重连
               </button>
             </div>
           )}
 
           <div className="stage-controls">
             <span className="muted">WebRTC · {connState}</span>
-            <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <button className="btn sm" onClick={toggleMute}>
-                {muted ? "🔇 开启声音" : "🔊 静音"}
+                {muted ? "🔇 开声" : "🔊 静音"}
               </button>
               <button className="btn sm" onClick={() => setDanmakuOn((v) => !v)}>
                 弹幕: {danmakuOn ? "开" : "关"}
               </button>
+              <button className="btn sm" onClick={() => setShowChat((v) => !v)}>
+                {showChat ? "隐藏聊天" : "聊天"}
+              </button>
+              {canPiP && (
+                <button className="btn sm" onClick={togglePiP}>
+                  画中画
+                </button>
+              )}
               <button className="btn sm" onClick={toggleFullscreen}>
                 全屏
               </button>
@@ -291,51 +427,53 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
           </div>
         </div>
 
-        <aside className="chat-sidebar">
-          <div className="chat-top">
-            <span>实时弹幕 / 聊天</span>
-            <input
-              className="input nick-input"
-              value={nick}
-              onChange={(e) => setNick(e.target.value)}
-              placeholder="昵称"
-            />
-          </div>
-
-          <div className="chat-messages">
-            {messages.map((m) => (
-              <div key={m.id} className="chat-line">
-                <span className="chat-user">{m.sender}:</span>
-                <span>{m.content}</span>
-              </div>
-            ))}
-            <div ref={chatEndRef} />
-          </div>
-
-          <div className="color-picker">
-            {DANMAKU_COLORS.map((c) => (
-              <button
-                key={c}
-                type="button"
-                className={`color-dot ${color === c ? "active" : ""}`}
-                style={{ backgroundColor: c }}
-                onClick={() => setColor(c)}
+        {showChat && (
+          <aside className="chat-sidebar">
+            <div className="chat-top">
+              <span>实时弹幕 / 聊天</span>
+              <input
+                className="input nick-input"
+                value={nick}
+                onChange={(e) => setNick(e.target.value)}
+                placeholder="昵称"
               />
-            ))}
-          </div>
+            </div>
 
-          <form className="chat-input-bar" onSubmit={sendChat}>
-            <input
-              className="input flex-1"
-              placeholder="发送弹幕..."
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-            />
-            <button className="btn primary sm" type="submit">
-              发送
-            </button>
-          </form>
-        </aside>
+            <div className="chat-messages">
+              {messages.map((m) => (
+                <div key={m.id} className="chat-line">
+                  <span className="chat-user">{m.sender}:</span>
+                  <span>{m.content}</span>
+                </div>
+              ))}
+              <div ref={chatEndRef} />
+            </div>
+
+            <div className="color-picker">
+              {DANMAKU_COLORS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  className={`color-dot ${color === c ? "active" : ""}`}
+                  style={{ backgroundColor: c }}
+                  onClick={() => setColor(c)}
+                />
+              ))}
+            </div>
+
+            <form className="chat-input-bar" onSubmit={sendChat}>
+              <input
+                className="input flex-1"
+                placeholder="发送弹幕..."
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+              />
+              <button className="btn primary sm" type="submit">
+                发送
+              </button>
+            </form>
+          </aside>
+        )}
       </div>
     </div>
   );

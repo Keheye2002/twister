@@ -37,3 +37,8 @@ jobs:
         run: cargo test --workspace --exclude twister-app
       - name: Check Tauri App Crate
         run: cargo check -p twister-app
+      - name: Check iOS Cross-Compilation (ARM64)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo check --target aarch64-apple-ios -p twister-app
