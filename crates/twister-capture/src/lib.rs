@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -9,6 +10,87 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 use twister_protocol::{AudioDeviceInfo, CaptureConfig, CaptureSourceInfo, CaptureSourceKind};
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static CACHED_HW_ENCODER: OnceLock<&'static str> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn configure_std_command(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn configure_std_command(_cmd: &mut std::process::Command) {}
+
+#[cfg(target_os = "windows")]
+fn configure_tokio_command(cmd: &mut Command) {
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn configure_tokio_command(_cmd: &mut Command) {}
+
+fn ffmpeg_binary_works(bin: &Path) -> bool {
+    let mut cmd = std::process::Command::new(bin);
+    configure_std_command(&mut cmd);
+    cmd.arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Resolve the `ffmpeg` executable path (checking PATH first, then common Windows install locations).
+pub fn resolve_ffmpeg_bin() -> Option<PathBuf> {
+    let default = PathBuf::from("ffmpeg");
+    if ffmpeg_binary_works(&default) {
+        return Some(default);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app_data);
+            candidates.push(base.join("Microsoft").join("WinGet").join("Links").join("ffmpeg.exe"));
+
+            let pkgs_dir = base.join("Microsoft").join("WinGet").join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&pkgs_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.contains("ffmpeg") {
+                        let pkg_path = entry.path();
+                        candidates.push(pkg_path.join("bin").join("ffmpeg.exe"));
+                        if let Ok(subs) = std::fs::read_dir(&pkg_path) {
+                            for sub in subs.flatten() {
+                                if sub.path().is_dir() {
+                                    candidates.push(sub.path().join("bin").join("ffmpeg.exe"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(user_profile) = std::env::var("USERPROFILE") {
+            candidates.push(PathBuf::from(user_profile).join("scoop").join("shims").join("ffmpeg.exe"));
+        }
+        candidates.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+        candidates.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"));
+
+        for path in candidates {
+            if path.is_file() && ffmpeg_binary_works(&path) {
+                return Some(path);
+            }
+        }
+    }
+
+    None
+}
 
 #[cfg(target_os = "macos")]
 const MACOS_SCK_HELPER_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/twister-sck-helper"));
@@ -79,13 +161,7 @@ pub fn has_native_capture_engine() -> bool {
 
 /// Check whether `ffmpeg` is available on PATH (optional on macOS; used for cameras and Win/Linux).
 pub fn check_ffmpeg_available() -> bool {
-    std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    resolve_ffmpeg_bin().is_some()
 }
 
 /// Enumerate available video capture sources on the current desktop OS.
@@ -106,7 +182,7 @@ pub fn list_capture_sources() -> Vec<CaptureSourceInfo> {
             id: "desktop".to_string(),
             name: "主桌面 (Windows Desktop)".to_string(),
             kind: CaptureSourceKind::Screen,
-            detail: "gdigrab 桌面采集 + 硬编自动探测 (NVENC/QSV/MF)".to_string(),
+            detail: "gdigrab 桌面采集 + 硬编自动探测 (NVENC/QSV/AMF/MF/x264)".to_string(),
         });
     }
 
@@ -284,45 +360,159 @@ fn parse_avfoundation_device_line(line: &str) -> Option<(String, String)> {
     }
 }
 
-/// Detect the best available low-latency H.264 encoder for FFmpeg paths.
+fn list_ffmpeg_encoders_output(ffmpeg_bin: &Path) -> String {
+    let mut cmd = std::process::Command::new(ffmpeg_bin);
+    configure_std_command(&mut cmd);
+    cmd.args(["-hide_banner", "-encoders"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+fn candidate_h264_encoders(prefer_hardware: bool, encoders_out: &str) -> Vec<&'static str> {
+    if !prefer_hardware {
+        return vec!["libx264"];
+    }
+
+    let mut list: Vec<&'static str> = Vec::new();
+
+    #[cfg(target_os = "macos")]
+    let hw_priority: &[&'static str] = &["h264_videotoolbox"];
+
+    #[cfg(target_os = "windows")]
+    let hw_priority: &[&'static str] = &["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"];
+
+    #[cfg(target_os = "linux")]
+    let hw_priority: &[&'static str] = &["h264_nvenc", "h264_vaapi", "h264_qsv"];
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let hw_priority: &[&'static str] = &[];
+
+    for &enc in hw_priority {
+        if encoders_out.contains(enc) {
+            list.push(enc);
+        }
+    }
+
+    if !list.contains(&"libx264") {
+        list.push("libx264");
+    }
+
+    list
+}
+
+fn encoder_pixel_format(encoder: &str) -> &'static str {
+    match encoder {
+        "h264_qsv" | "h264_amf" | "h264_mf" | "h264_vaapi" => "nv12",
+        _ => "yuv420p",
+    }
+}
+
+/// Probe whether a specific FFmpeg H.264 encoder can actually initialize and encode a frame
+/// on the current machine (guards against drivers/hardware missing at runtime).
+fn probe_h264_encoder(ffmpeg_bin: &Path, encoder: &str) -> std::result::Result<(), String> {
+    let pix_fmt = encoder_pixel_format(encoder);
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        "color=c=black:s=256x144:r=30:d=0.05".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        format!("format={}", pix_fmt),
+        "-c:v".into(),
+        encoder.into(),
+        "-b:v".into(),
+        "1000k".into(),
+        "-g".into(),
+        "30".into(),
+        "-bf".into(),
+        "0".into(),
+        "-pix_fmt".into(),
+        pix_fmt.into(),
+    ];
+    append_encoder_flags(&mut args, encoder);
+    args.extend(["-f".into(), "null".into(), "-".into()]);
+
+    let mut cmd = std::process::Command::new(ffmpeg_bin);
+    configure_std_command(&mut cmd);
+    let output = cmd
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| e.to_string())?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first_err = stderr
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("encoder probe failed")
+            .trim()
+            .to_string();
+        Err(first_err)
+    }
+}
+
+fn detect_best_h264_encoder_with_bin(
+    prefer_hardware: bool,
+    ffmpeg_bin: &Path,
+    encoders_out: &str,
+) -> &'static str {
+    if !prefer_hardware {
+        return "libx264";
+    }
+
+    if let Some(&cached) = CACHED_HW_ENCODER.get() {
+        return cached;
+    }
+
+    for enc in candidate_h264_encoders(true, encoders_out) {
+        if enc == "libx264" {
+            let _ = CACHED_HW_ENCODER.set("libx264");
+            return "libx264";
+        }
+        match probe_h264_encoder(ffmpeg_bin, enc) {
+            Ok(()) => {
+                info!(encoder = enc, "probed working H.264 hardware encoder");
+                let _ = CACHED_HW_ENCODER.set(enc);
+                return enc;
+            }
+            Err(reason) => {
+                warn!(encoder = enc, reason = %reason, "H.264 hardware encoder unavailable, trying next");
+            }
+        }
+    }
+
+    let _ = CACHED_HW_ENCODER.set("libx264");
+    "libx264"
+}
+
+/// Detect the best actually-working low-latency H.264 encoder for FFmpeg paths.
 pub fn detect_best_h264_encoder(prefer_hardware: bool) -> &'static str {
     if !prefer_hardware {
         return "libx264";
     }
 
-    let encoders_out = std::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-
-    #[cfg(target_os = "macos")]
-    {
-        if encoders_out.contains("h264_videotoolbox") {
-            return "h264_videotoolbox";
-        }
+    if let Some(&cached) = CACHED_HW_ENCODER.get() {
+        return cached;
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        for enc in ["h264_nvenc", "h264_qsv", "h264_mf"] {
-            if encoders_out.contains(enc) {
-                return enc;
-            }
-        }
-    }
+    let Some(ffmpeg_bin) = resolve_ffmpeg_bin() else {
+        return "libx264";
+    };
 
-    #[cfg(target_os = "linux")]
-    {
-        for enc in ["h264_nvenc", "h264_vaapi"] {
-            if encoders_out.contains(enc) {
-                return enc;
-            }
-        }
-    }
-
-    "libx264"
+    let encoders_out = list_ffmpeg_encoders_output(&ffmpeg_bin);
+    detect_best_h264_encoder_with_bin(true, &ffmpeg_bin, &encoders_out)
 }
 
 /// Manages an active capture + hardware-encode -> local loopback RTP pipeline.
@@ -361,36 +551,130 @@ impl CapturePipeline {
             .await;
         }
 
-        if !check_ffmpeg_available() {
-            return Err(anyhow!(
+        let prefer_hardware = config.prefer_hardware;
+        let (ffmpeg_bin, encoders_to_try) = tokio::task::spawn_blocking(move || {
+            let bin = resolve_ffmpeg_bin()?;
+            let encoders_out = list_ffmpeg_encoders_output(&bin);
+            let all_candidates = candidate_h264_encoders(prefer_hardware, &encoders_out);
+            let best = detect_best_h264_encoder_with_bin(prefer_hardware, &bin, &encoders_out);
+
+            let mut ordered = Vec::with_capacity(all_candidates.len());
+            ordered.push(best);
+            if let Some(pos) = all_candidates.iter().position(|&e| e == best) {
+                for &enc in &all_candidates[pos + 1..] {
+                    if !ordered.contains(&enc) {
+                        ordered.push(enc);
+                    }
+                }
+            }
+            if !ordered.contains(&"libx264") {
+                ordered.push("libx264");
+            }
+            Some((bin, ordered))
+        })
+        .await
+        .context("failed to probe FFmpeg environment")?
+        .ok_or_else(|| {
+            anyhow!(
                 "未检测到 ffmpeg，请先安装 ffmpeg（macOS: brew install ffmpeg / Windows: winget install Gyan.FFmpeg / Linux: apt install ffmpeg）"
-            ));
+            )
+        })?;
+
+        let mut last_err = String::from("FFmpeg 进程启动后立即退出");
+
+        for encoder in encoders_to_try {
+            let args = build_ffmpeg_args(config, encoder, video_rtp_port, audio_rtp_port);
+            info!(ffmpeg = %ffmpeg_bin.display(), encoder, ?args, "starting FFmpeg capture pipeline");
+            push_log(
+                &recent_logs,
+                format!("[twister] trying FFmpeg encoder: {}", encoder),
+            )
+            .await;
+
+            let mut cmd = Command::new(&ffmpeg_bin);
+            configure_tokio_command(&mut cmd);
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            let mut child = cmd
+                .spawn()
+                .context("failed to spawn ffmpeg capture process")?;
+
+            let attempt_logs = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+            if let Some(stderr) = child.stderr.take() {
+                spawn_log_collector(
+                    "ffmpeg",
+                    stderr,
+                    Arc::clone(&recent_logs),
+                    Some(Arc::clone(&attempt_logs)),
+                );
+            }
+
+            // Monitor briefly to catch immediate encoder/device initialization failures and allow fallback
+            let mut failed_reason: Option<String> = None;
+            let startup_deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+            while tokio::time::Instant::now() < startup_deadline {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        // Allow stderr collector a brief moment to drain final lines
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let logs = attempt_logs.lock().await;
+                        let detail = logs
+                            .iter()
+                            .find(|l| {
+                                let lower = l.to_ascii_lowercase();
+                                lower.contains("error")
+                                    || lower.contains("failed")
+                                    || lower.contains("not support")
+                                    || lower.contains("invalid")
+                                    || lower.contains("unrecognized")
+                            })
+                            .or_else(|| logs.back())
+                            .cloned()
+                            .unwrap_or_else(|| format!("exit status {}", status));
+                        warn!(
+                            encoder,
+                            ?status,
+                            detail = %detail,
+                            "FFmpeg exited during startup; trying next encoder"
+                        );
+                        failed_reason = Some(format!("{} 启动失败: {}", encoder, detail));
+                        break;
+                    }
+                    Ok(None) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(err) => {
+                        let _ = child.kill().await;
+                        failed_reason = Some(format!("{} 状态检测失败: {}", encoder, err));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(reason) = failed_reason {
+                last_err = reason;
+                continue;
+            }
+
+            info!(encoder, "FFmpeg capture pipeline active");
+            push_log(
+                &recent_logs,
+                format!("[twister] active FFmpeg encoder: {}", encoder),
+            )
+            .await;
+
+            return Ok(Arc::new(Self {
+                primary_child: Mutex::new(Some(child)),
+                encoder: encoder.to_string(),
+                recent_logs,
+            }));
         }
 
-        let encoder = detect_best_h264_encoder(config.prefer_hardware);
-        let args = build_ffmpeg_args(config, encoder, video_rtp_port, audio_rtp_port);
-        info!(encoder, ?args, "starting FFmpeg capture pipeline");
-
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = cmd
-            .spawn()
-            .context("failed to spawn ffmpeg capture process")?;
-
-        if let Some(stderr) = child.stderr.take() {
-            spawn_log_collector("ffmpeg", stderr, Arc::clone(&recent_logs));
-        }
-
-        Ok(Arc::new(Self {
-            primary_child: Mutex::new(Some(child)),
-            encoder: encoder.to_string(),
-            recent_logs,
-        }))
+        Err(anyhow!("所有视频编码器均启动失败（{}）", last_err))
     }
 
     #[cfg(target_os = "macos")]
@@ -565,12 +849,17 @@ fn spawn_log_collector(
     tag: &'static str,
     stderr: tokio::process::ChildStderr,
     logs: Arc<Mutex<VecDeque<String>>>,
+    attempt_logs: Option<Arc<Mutex<VecDeque<String>>>>,
 ) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = reader.next_line().await {
             debug!(target: "capture", "[{}] {}", tag, line);
-            push_log(&logs, format!("[{}] {}", tag, line)).await;
+            let formatted = format!("[{}] {}", tag, line);
+            push_log(&logs, formatted.clone()).await;
+            if let Some(ref extra) = attempt_logs {
+                push_log(extra, formatted).await;
+            }
         }
     });
 }
@@ -600,6 +889,43 @@ fn append_encoder_flags(args: &mut Vec<String>, encoder: &str) {
                 "-zerolatency".into(),
                 "1".into(),
             ]);
+        }
+        "h264_qsv" => {
+            args.extend([
+                "-preset".into(),
+                "veryfast".into(),
+                "-profile:v".into(),
+                "baseline".into(),
+                "-low_delay_brc".into(),
+                "1".into(),
+                "-forced_idr".into(),
+                "1".into(),
+                "-async_depth".into(),
+                "1".into(),
+            ]);
+        }
+        "h264_amf" => {
+            args.extend([
+                "-usage".into(),
+                "ultralowlatency".into(),
+                "-profile:v".into(),
+                "constrained_baseline".into(),
+                "-quality".into(),
+                "speed".into(),
+                "-rc".into(),
+                "cbr".into(),
+            ]);
+        }
+        "h264_mf" => {
+            args.extend([
+                "-rate_control".into(),
+                "cbr".into(),
+                "-scenario".into(),
+                "live_streaming".into(),
+            ]);
+        }
+        "h264_vaapi" => {
+            args.extend(["-profile:v".into(), "constrained_baseline".into()]);
         }
         _ => {
             args.extend([
@@ -636,10 +962,12 @@ fn build_ffmpeg_args(
     let fps_str = effective_fps.to_string();
     let bitrate_str = format!("{}k", config.bitrate_kbps.clamp(500, 30_000));
     let bufsize_str = format!("{}k", config.bitrate_kbps.clamp(500, 30_000));
+    let pix_fmt = encoder_pixel_format(encoder);
     let scale_filter = format!(
-        "scale=w={}:h={}:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p",
+        "scale=w={}:h={}:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format={}",
         config.width.clamp(320, 3840),
-        config.height.clamp(240, 2160)
+        config.height.clamp(240, 2160),
+        pix_fmt
     );
 
     let mut has_audio = false;
@@ -764,7 +1092,7 @@ fn build_ffmpeg_args(
         "-bf".into(),
         "0".into(),
         "-pix_fmt".into(),
-        "yuv420p".into(),
+        pix_fmt.into(),
     ]);
 
     append_encoder_flags(&mut args, encoder);
@@ -805,4 +1133,172 @@ fn build_ffmpeg_args(
     }
 
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_screen_config() -> CaptureConfig {
+        CaptureConfig {
+            source_id: "desktop".into(),
+            source_kind: CaptureSourceKind::Screen,
+            audio_device: None,
+            capture_system_audio: false,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 8000,
+            prefer_hardware: true,
+        }
+    }
+
+    #[test]
+    fn hardware_encoders_use_matching_pixel_format_and_no_x264_flags() {
+        let cfg = sample_screen_config();
+        for enc in [
+            "h264_nvenc",
+            "h264_qsv",
+            "h264_amf",
+            "h264_mf",
+            "h264_vaapi",
+            "h264_videotoolbox",
+        ] {
+            let args = build_ffmpeg_args(&cfg, enc, 50000, 50002);
+            assert!(
+                !args.iter().any(|a| a == "-x264-params"),
+                "encoder {} must not receive -x264-params: {:?}",
+                enc,
+                args
+            );
+            let expected_fmt = encoder_pixel_format(enc);
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "-pix_fmt" && w[1] == expected_fmt),
+                "encoder {} expected -pix_fmt {}",
+                enc,
+                expected_fmt
+            );
+            assert!(
+                args.iter()
+                    .any(|a| a.contains(&format!("format={}", expected_fmt))),
+                "encoder {} expected scale filter format={}",
+                enc,
+                expected_fmt
+            );
+        }
+    }
+
+    #[test]
+    fn libx264_uses_yuv420p_and_repeat_headers() {
+        let cfg = sample_screen_config();
+        let args = build_ffmpeg_args(&cfg, "libx264", 50000, 50002);
+        assert!(args.windows(2).any(|w| w[0] == "-pix_fmt" && w[1] == "yuv420p"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-x264-params" && w[1].contains("repeat-headers=1")));
+    }
+
+    #[test]
+    fn candidate_list_respects_prefer_hardware_and_always_ends_with_libx264() {
+        let fake_out = " V....D libx264\n V....D h264_nvenc\n V..... h264_qsv\n V....D h264_amf\n V....D h264_mf\n V....D h264_videotoolbox\n V....D h264_vaapi\n";
+        assert_eq!(candidate_h264_encoders(false, fake_out), vec!["libx264"]);
+
+        let hw = candidate_h264_encoders(true, fake_out);
+        assert_eq!(hw.last().copied(), Some("libx264"));
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            hw,
+            vec!["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264"]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_test_pattern_streams_rtp_packets_when_ffmpeg_available() {
+        if std::env::var_os("CI").is_some()
+            || (!has_native_capture_engine() && !check_ffmpeg_available())
+        {
+            return;
+        }
+
+        let video_udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind video udp");
+        let audio_udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind audio udp");
+        let video_port = video_udp.local_addr().unwrap().port();
+        let audio_port = audio_udp.local_addr().unwrap().port();
+
+        let cfg = CaptureConfig {
+            source_id: "testsrc".into(),
+            source_kind: CaptureSourceKind::TestPattern,
+            audio_device: None,
+            capture_system_audio: false,
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_kbps: 2000,
+            prefer_hardware: true,
+        };
+
+        let pipeline = CapturePipeline::start(&cfg, video_port, audio_port)
+            .await
+            .expect("test pattern pipeline should start cleanly");
+        assert!(pipeline.is_running().await);
+        eprintln!("active test pattern encoder: {}", pipeline.encoder());
+
+        let mut buf = vec![0u8; 65536];
+        let recv_res = tokio::time::timeout(Duration::from_secs(4), video_udp.recv(&mut buf)).await;
+        let n = recv_res
+            .expect("timed out waiting for video RTP packet")
+            .expect("udp recv failed");
+        assert!(n > 12, "expected valid RTP packet (>12 bytes), got {}", n);
+
+        pipeline.stop().await;
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_desktop_capture_streams_rtp_packets_locally() {
+        if std::env::var_os("CI").is_some() || !check_ffmpeg_available() {
+            return;
+        }
+
+        let video_udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind video udp");
+        let audio_udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind audio udp");
+        let video_port = video_udp.local_addr().unwrap().port();
+        let audio_port = audio_udp.local_addr().unwrap().port();
+
+        let cfg = CaptureConfig {
+            source_id: "desktop".into(),
+            source_kind: CaptureSourceKind::Screen,
+            audio_device: None,
+            capture_system_audio: false,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 8000,
+            prefer_hardware: true,
+        };
+
+        let pipeline = CapturePipeline::start(&cfg, video_port, audio_port)
+            .await
+            .expect("Windows desktop capture pipeline should start cleanly");
+        assert!(pipeline.is_running().await);
+        eprintln!("active Windows desktop encoder: {}", pipeline.encoder());
+
+        let mut buf = vec![0u8; 65536];
+        let recv_res = tokio::time::timeout(Duration::from_secs(4), video_udp.recv(&mut buf)).await;
+        let n = recv_res
+            .expect("timed out waiting for Windows desktop RTP packet")
+            .expect("udp recv failed");
+        assert!(n > 12, "expected valid RTP packet (>12 bytes), got {}", n);
+
+        pipeline.stop().await;
+    }
 }
