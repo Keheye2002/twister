@@ -19,6 +19,10 @@ fn main() {
                 "-framework",
                 "ScreenCaptureKit",
                 "-framework",
+                "VideoToolbox",
+                "-framework",
+                "AudioToolbox",
+                "-framework",
                 "CoreGraphics",
                 "-framework",
                 "CoreMedia",
@@ -30,7 +34,7 @@ fn main() {
             ])
             .arg(&helper_bin)
             .status()
-            .expect("failed to invoke swiftc for macOS ScreenCaptureKit helper");
+            .expect("failed to invoke swiftc for macOS native capture helper");
 
         assert!(
             status.success(),

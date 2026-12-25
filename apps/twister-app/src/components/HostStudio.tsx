@@ -5,6 +5,7 @@ import {
   getHostStatus,
   listAudioDevices,
   listCaptureSources,
+  onHostStopped,
   startHosting,
   stopHosting,
 } from "../lib/tauri";
@@ -38,6 +39,7 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
   const [presetIdx, setPresetIdx] = useState(2);
   const [bitrateKbps, setBitrateKbps] = useState(8000);
   const [preferHardware, setPreferHardware] = useState(true);
+  const [captureSystemAudio, setCaptureSystemAudio] = useState(true);
 
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [qrSvg, setQrSvg] = useState<string>("");
@@ -70,15 +72,32 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
 
   const sourceKey = (s: CaptureSourceInfo) => `${s.kind}:${s.id}`;
 
-  useEffect(() => {
+  const refreshSources = () => {
     listCaptureSources().then((list) => {
       setSources(list);
-      if (list.length > 0) setSelectedSourceId(sourceKey(list[0]));
+      if (list.length > 0 && !list.some((s) => sourceKey(s) === selectedSourceId)) {
+        setSelectedSourceId(sourceKey(list[0]));
+      }
     });
+  };
+
+  useEffect(() => {
+    refreshSources();
     listAudioDevices().then(setAudioDevices);
     getHostStatus().then((st) => {
       if (st) setStatus(st);
     });
+    let unlisten: (() => void) | null = null;
+    onHostStopped(() => {
+      previewPlayerRef.current?.disconnect();
+      setStatus(null);
+      setLogs([]);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -129,7 +148,8 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
           ? {
               sourceId: selectedSource.id,
               sourceKind: selectedSource.kind,
-              audioDevice: selectedAudio || null,
+              audioDevice: selectedSource.kind === "camera" ? selectedAudio || null : null,
+              captureSystemAudio,
               width: preset.width,
               height: preset.height,
               fps: preset.fps,
@@ -175,8 +195,12 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
           </p>
         </div>
         <div className="hero-actions">
-          {!caps.hasFfmpeg && (
-            <span className="warn-pill">未检测到 FFmpeg（仅支持 OBS WHIP 推流）</span>
+          {caps.hasNativeCapture ? (
+            <span className="pill ok">⚡ 原生硬编引擎 (零 FFmpeg)</span>
+          ) : (
+            !caps.hasFfmpeg && (
+              <span className="warn-pill">未检测到 FFmpeg（仅支持 OBS WHIP 推流）</span>
+            )
           )}
           {status?.running ? (
             <button className="btn danger" disabled={busy} onClick={handleStop}>
@@ -231,24 +255,83 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
           </div>
 
           <label className="field">
-            <span>画面采集源</span>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span>画面采集源（支持屏幕 / 独立窗口）</span>
+              <button
+                type="button"
+                className="btn sm"
+                style={{ padding: "2px 8px", fontSize: 11 }}
+                disabled={!!status?.running}
+                onClick={refreshSources}
+              >
+                刷新窗口
+              </button>
+            </div>
             <select
               className="input"
               disabled={!!status?.running}
               value={selectedSourceId}
               onChange={(e) => setSelectedSourceId(e.target.value)}
             >
-              {sources.map((s) => (
-                <option key={sourceKey(s)} value={sourceKey(s)}>
-                  {s.name}
-                </option>
-              ))}
+              {sources.some((s) => s.kind === "screen") && (
+                <optgroup label="桌面屏幕">
+                  {sources
+                    .filter((s) => s.kind === "screen")
+                    .map((s) => (
+                      <option key={sourceKey(s)} value={sourceKey(s)}>
+                        {s.name}
+                      </option>
+                    ))}
+                </optgroup>
+              )}
+              {sources.some((s) => s.kind === "window") && (
+                <optgroup label="独立应用窗口">
+                  {sources
+                    .filter((s) => s.kind === "window")
+                    .map((s) => (
+                      <option key={sourceKey(s)} value={sourceKey(s)}>
+                        {s.name}
+                      </option>
+                    ))}
+                </optgroup>
+              )}
+              {sources.some((s) => s.kind === "camera") && (
+                <optgroup label="摄像头">
+                  {sources
+                    .filter((s) => s.kind === "camera")
+                    .map((s) => (
+                      <option key={sourceKey(s)} value={sourceKey(s)}>
+                        {s.name}
+                      </option>
+                    ))}
+                </optgroup>
+              )}
+              <optgroup label="其他模式">
+                {sources
+                  .filter((s) => s.kind === "testPattern" || s.kind === "obsWhip")
+                  .map((s) => (
+                    <option key={sourceKey(s)} value={sourceKey(s)}>
+                      {s.name}
+                    </option>
+                  ))}
+              </optgroup>
             </select>
             {selectedSource && <small className="muted">{selectedSource.detail}</small>}
           </label>
 
-          {audioDevices.length > 0 &&
-            (selectedSource?.kind === "screen" || selectedSource?.kind === "camera") && (
+          {(selectedSource?.kind === "screen" || selectedSource?.kind === "window") && (
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                disabled={!!status?.running}
+                checked={captureSystemAudio}
+                onChange={(e) => setCaptureSystemAudio(e.target.checked)}
+              />
+              <span>采集系统声音（原生内录，无需虚拟声卡，自动防回声）</span>
+            </label>
+          )}
+
+          {audioDevices.length > 0 && selectedSource?.kind === "camera" && (
             <label className="field">
               <span>音频输入设备（可选）</span>
               <select
@@ -329,6 +412,7 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
                     <span>{status.stats.viewerCount} 观众</span>
                     <span>{status.stats.estimatedBitrateKbps} kbps</span>
                     <span>{status.stats.videoPackets} 视频包</span>
+                    <span>{status.stats.audioPackets} 音频包</span>
                     <button
                       className="btn sm"
                       style={{ padding: "2px 8px", fontSize: 11 }}

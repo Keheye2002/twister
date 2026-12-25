@@ -19,6 +19,7 @@ export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
       isDesktop: false,
       os: "web",
       hasFfmpeg: false,
+      hasNativeCapture: false,
       hostname: window.location.hostname || "browser",
       lanIps: [],
     };
@@ -38,6 +39,11 @@ export async function onLanHostsUpdated(
   return listen<DiscoveredHost[]>("lan-hosts-updated", (event) => {
     cb(event.payload);
   });
+}
+
+export async function onHostStopped(cb: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("host-stopped", () => cb());
 }
 
 export async function listCaptureSources(): Promise<CaptureSourceInfo[]> {

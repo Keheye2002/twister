@@ -17,6 +17,7 @@ export function App() {
     isDesktop: true,
     os: "unknown",
     hasFfmpeg: true,
+    hasNativeCapture: false,
     hostname: "twister",
     lanIps: [],
   });

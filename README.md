@@ -20,6 +20,7 @@
 ```text
 twister/
 ├── Cargo.toml                     # Rust Workspace
+├── docs/ROADMAP.md                # 分阶段开发规划 (v0.1 ~ v1.0)
 ├── docs/ARCHITECTURE.md           # 系统架构、协议与移动端打包说明
 ├── crates/
 │   ├── twister-protocol/          # 共享协议模型（房间、信令、弹幕、mDNS、采集配置）

@@ -12,8 +12,12 @@ use twister_protocol::{
 };
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tauri::menu::{Menu, MenuItem};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use twister_capture::{
-    check_ffmpeg_available, list_audio_devices as capture_list_audio,
+    check_ffmpeg_available, has_native_capture_engine, list_audio_devices as capture_list_audio,
     list_capture_sources as capture_list_sources, CapturePipeline,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -27,6 +31,7 @@ pub struct PlatformCapabilities {
     pub is_desktop: bool,
     pub os: String,
     pub has_ffmpeg: bool,
+    pub has_native_capture: bool,
     pub hostname: String,
     pub lan_ips: Vec<String>,
 }
@@ -54,14 +59,16 @@ impl AppState {
 #[tauri::command]
 async fn get_platform_capabilities() -> PlatformCapabilities {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let (is_desktop, has_ffmpeg) = (true, check_ffmpeg_available());
+    let (is_desktop, has_ffmpeg, has_native_capture) =
+        (true, check_ffmpeg_available(), has_native_capture_engine());
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let (is_desktop, has_ffmpeg) = (false, false);
+    let (is_desktop, has_ffmpeg, has_native_capture) = (false, false, false);
 
     PlatformCapabilities {
         is_desktop,
         os: std::env::consts::OS.to_string(),
         has_ffmpeg,
+        has_native_capture,
         hostname: local_hostname(),
         lan_ips: detect_lan_ips().into_iter().map(|ip| ip.to_string()).collect(),
     }
@@ -239,6 +246,66 @@ async fn stop_hosting_internal(state: &AppState) {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_desktop_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "显示 Twister 主窗口", true, None::<&str>)?;
+    let stop_item = MenuItem::with_id(app, "stop", "停止当前直播", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出 Twister", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &stop_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("twister-tray")
+        .tooltip("Twister 局域网直播")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            "show" => {
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            }
+            "stop" => {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<AppState>();
+                    stop_hosting_internal(&state).await;
+                    let _ = handle.emit("host-stopped", ());
+                });
+            }
+            "quit" => {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<AppState>();
+                    stop_hosting_internal(&state).await;
+                    handle.exit(0);
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if let Some(win) = tray.app_handle().get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -251,6 +318,11 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState::new())
         .setup(|app| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Err(err) = setup_desktop_tray(app) {
+                warn!(error = %err, "failed to initialize desktop system tray");
+            }
+
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 match MdnsScanner::start() {
@@ -270,6 +342,24 @@ pub fn run() {
                 }
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                let is_hosting = state
+                    .server
+                    .try_lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if is_hosting {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    info!("main window hidden to system tray while broadcasting");
+                }
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
             get_platform_capabilities,

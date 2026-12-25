@@ -37,9 +37,17 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     capture_test: bool,
 
-    /// 直接采集本机桌面屏幕 ID（如 macOS 上的 "1" 或 Windows 上的 "desktop"）
+    /// 直接采集本机桌面屏幕 ID（如 macOS 上的 "0" 或 Windows 上的 "desktop"）
     #[arg(long)]
     capture_screen: Option<String>,
+
+    /// 直接采集单个应用窗口 ID（通过 --list-sources 查看）
+    #[arg(long)]
+    capture_window: Option<String>,
+
+    /// 开启原生系统声音内录（macOS ScreenCaptureKit / Linux PulseAudio）
+    #[arg(long, default_value_t = true)]
+    system_audio: bool,
 
     /// 推流宽度
     #[arg(long, default_value_t = 1920)]
@@ -91,15 +99,22 @@ async fn main() -> Result<()> {
     .await?;
 
     let mut capture_handle = None;
-    if cli.capture_test || cli.capture_screen.is_some() {
+    if cli.capture_test || cli.capture_screen.is_some() || cli.capture_window.is_some() {
+        let (source_kind, source_id) = if cli.capture_test {
+            (CaptureSourceKind::TestPattern, "testsrc".to_string())
+        } else if let Some(wid) = cli.capture_window.clone() {
+            (CaptureSourceKind::Window, wid)
+        } else {
+            (
+                CaptureSourceKind::Screen,
+                cli.capture_screen.clone().unwrap_or_else(|| "0".into()),
+            )
+        };
         let cfg = CaptureConfig {
-            source_id: cli.capture_screen.clone().unwrap_or_else(|| "testsrc".into()),
-            source_kind: if cli.capture_test {
-                CaptureSourceKind::TestPattern
-            } else {
-                CaptureSourceKind::Screen
-            },
+            source_id,
+            source_kind,
             audio_device: None,
+            capture_system_audio: cli.system_audio,
             width: cli.width,
             height: cli.height,
             fps: cli.fps,

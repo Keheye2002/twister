@@ -140,6 +140,7 @@ pub struct VerifyPasswordResponse {
 #[serde(rename_all = "camelCase")]
 pub enum CaptureSourceKind {
     Screen,
+    Window,
     Camera,
     TestPattern,
     ObsWhip,
@@ -170,6 +171,8 @@ pub struct CaptureConfig {
     pub source_id: String,
     pub source_kind: CaptureSourceKind,
     pub audio_device: Option<String>,
+    #[serde(default)]
+    pub capture_system_audio: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -183,6 +186,7 @@ impl Default for CaptureConfig {
             source_id: "0".to_string(),
             source_kind: CaptureSourceKind::Screen,
             audio_device: None,
+            capture_system_audio: true,
             width: 1920,
             height: 1080,
             fps: 60,

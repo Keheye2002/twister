@@ -2,6 +2,7 @@ export interface PlatformCapabilities {
   isDesktop: boolean;
   os: string;
   hasFfmpeg: boolean;
+  hasNativeCapture: boolean;
   hostname: string;
   lanIps: string[];
 }
@@ -60,7 +61,7 @@ export interface ServerStatus {
   hostToken?: string | null;
 }
 
-export type CaptureSourceKind = "screen" | "camera" | "testPattern" | "obsWhip";
+export type CaptureSourceKind = "screen" | "window" | "camera" | "testPattern" | "obsWhip";
 
 export interface CaptureSourceInfo {
   id: string;
@@ -78,6 +79,7 @@ export interface CaptureConfig {
   sourceId: string;
   sourceKind: CaptureSourceKind;
   audioDevice: string | null;
+  captureSystemAudio: boolean;
   width: number;
   height: number;
   fps: number;
