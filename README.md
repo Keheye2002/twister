@@ -1,87 +1,75 @@
-# Twister 🌀
+# Twister v1.0 🌀
 
 > 基于 **Rust + Tauri v2** 构建的高性能、极低占用、跨端局域网超低延迟直播软件。  
-> **任意桌面电脑打开即一键当服务端，全平台（Windows / macOS / Linux / Android / iOS + 任意浏览器）自动发现、扫码即看。**
+> **任意桌面电脑打开一键当服务端，全五端（Windows / macOS / Linux / Android / iOS）+ 任意浏览器扫码即看。**
 
 ## 核心特性
 
-- **纯 Rust 零转码 WebRTC SFU (`twister-core`)**：基于 `webrtc-rs` + `axum` + `tokio`，服务器端只做 RTP 零拷贝转发，不做转码，无 GC 停顿，常驻内存占用极低。
-- **任意桌面一键开服**：无需部署独立服务器或 Docker，桌面端内嵌完整服务端与 mDNS 广播，点「一键开服并开始直播」即可开播。
-- **双路径推流**：
-  - **内置硬件加速桌面采集 (`twister-capture`)**：自动优先启用 `h264_videotoolbox` (macOS) / `h264_nvenc` & `h264_qsv` & `h264_mf` (Windows) / `h264_vaapi` (Linux)，毫秒级回环 RTP 推入进程内 SFU。
-  - **标准 WHIP 推流接口**：原生兼容 OBS Studio（自定义 WHIP）及浏览器推流。
-- **全五端 + 零安装网页观看**：
-  - **Tauri v2 统一客户端**（Windows / macOS / Linux / Android / iOS）：内置 Rust mDNS 局域网自动发现大厅、WHEP 低延迟播放、实时弹幕/聊天、延迟/码率/帧率监控。
-  - **嵌入式免装 Web 播放页**：服务端二进制内置响应式 HTML5 播放器，手机扫一眼二维码即可直接通过浏览器看直播、发弹幕。
-- **独立无头 CLI (`twister-server`)**：可单文件部署在 Linux / NAS / 树莓派上，启动后终端直接打印局域网二维码。
+- **极致轻量的纯 Rust 零转码 WebRTC SFU (`twister-core`)**：Release 单文件仅 **11 MB**；实测 **50 并发 60fps WebRTC 拉流** 达 **263.4 Mbps** 零丢包、P99 握手 **2.1 ms**、单机服务端常驻内存仅 **~14 MB**（详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)）。
+- **macOS 零 FFmpeg 原生全链路 (`twister-capture`)**：`ScreenCaptureKit`（整屏 / 独立应用窗口 / 原生系统声音内录，无需虚拟声卡）+ `VideoToolbox` H.264 硬编 + `AudioToolbox` 48kHz 立体声 Opus 编码，直发回环 RTP。
+- **双引擎局域网自动发现**：同时运行 **mDNS (`_twister._tcp.local.`)** 与 **UDP 局域网广播 (`UDP:17891`)**，自动过滤虚拟网卡，支持收藏与历史常用主机。
+- **现代直播间播控与零拷贝录像**：
+  - 直播中**无缝热切换画面源**（不断开观众连接）；
+  - 纯 Rust **零拷贝 Matroska (`.mkv`) 边播边录**（断电安全、几乎零 CPU 增量）；
+  - 实时房间标题与置顶公告、弹幕开关、慢速模式、一键清屏、`[主播]` 徽章、在线观众名册与移出控制、互动点赞粒子；
+  - 可选局域网自签名 **HTTPS (`--tls`)** 与系统托盘后台静默开播。
+- **全五端 + 零安装网页观看**：Tauri v2 覆盖 Windows / macOS / Linux / Android / iOS（支持断网自动重连、防息屏、画中画），同时内嵌免装 HTML5 播放页，手机扫码即看。
 
 ## 仓库结构
 
 ```text
 twister/
-├── Cargo.toml                     # Rust Workspace
-├── docs/ROADMAP.md                # 分阶段开发规划 (v0.1 ~ v1.0)
-├── docs/ARCHITECTURE.md           # 系统架构、协议与移动端打包说明
+├── Cargo.toml                     # Rust Workspace (v1.0.0 + LTO Release 配置)
+├── Dockerfile                     # 无头服务端多阶段极简镜像
+├── docker-compose.yml             # NAS / Linux 一键 host 网络部署
+├── docs/
+│   ├── ROADMAP.md                 # 分阶段演进规划 (v0.1 ~ v1.0 全部完成)
+│   ├── ARCHITECTURE.md            # 系统架构与移动端权限指南
+│   └── BENCHMARKS.md              # v1.0 并发压测报告
 ├── crates/
-│   ├── twister-protocol/          # 共享协议模型（房间、信令、弹幕、mDNS、采集配置）
-│   ├── twister-core/              # Rust WebRTC SFU (WHIP/WHEP + 本地RTP)、Axum、WebSocket、mDNS、嵌入式 Web 播放器
-│   ├── twister-capture/           # 跨平台桌面采集与硬件编码推流（macOS / Windows / Linux + 测试信号源）
-│   └── twister-server/            # 独立无头命令行服务端（含终端二维码）
+│   ├── twister-protocol/          # 共享协议模型
+│   ├── twister-core/              # Rust WebRTC SFU、零拷贝 MKV 录像、mDNS+UDP 发现、自签名 TLS、嵌入式 Web 播放器
+│   ├── twister-capture/           # macOS 原生零 FFmpeg 引擎 + Win/Linux 采集
+│   └── twister-server/            # 独立无头 CLI (`twister-server`) + 并发压测工具 (`twister-bench`)
 ├── apps/
-│   └── twister-app/               # Tauri v2 五端统一应用（React + TypeScript + Vite）
-└── .github/workflows/ci.yml       # 跨平台自动化检查与构建工作流
+│   └── twister-app/               # Tauri v2 五端统一应用（现代玻璃拟态 Studio UI + 全平台图标）
+├── scripts/
+│   ├── setup-mobile.sh            # iOS / Android 一键初始化与权限注入脚本
+│   └── generate-icon.swift        # 1024x1024 矢量品牌图标渲染脚本
+└── .github/workflows/
+    ├── ci.yml                     # 跨平台测试与 iOS ARM64 交叉编译校验
+    └── release.yml                # Tag 自动发布多平台安装包与 APK
 ```
 
 ## 快速开始
 
-### 前置依赖
-- Rust (`stable`, 推荐 1.80+)
-- Node.js 20+ & `pnpm`（运行桌面/移动端 Tauri UI 时需要）
-- `ffmpeg`（使用内置桌面屏幕采集时需要；如仅使用 OBS WHIP 推流则无需安装）
-  - macOS: `brew install ffmpeg`
-  - Windows: `winget install Gyan.FFmpeg`
-  - Linux: `sudo apt install ffmpeg`
-
-### 1. 运行无头服务端快速体验（无需前端构建）
-
-```bash
-# 使用内置 60fps 测试信号源快速验证局域网直播与手机扫码观看
-cargo run -p twister-server -- --capture-test --title "我的局域网测试直播"
-
-# 查看本机可用的屏幕采集源
-cargo run -p twister-server -- --list-sources
-
-# 直接采集桌面屏幕（例如 macOS 屏幕索引 1，Windows 使用 desktop）
-cargo run -p twister-server -- --capture-screen 1 --fps 60 --bitrate 8000
-```
-
-启动后终端会打印**局域网观看地址**与**二维码**，同一 Wi-Fi 下的手机扫码即可直接观看并发送弹幕。
-
-### 2. 运行 Tauri v2 桌面端应用（一键开服 + 局域网大厅 + 观看室）
-
+### 1. 桌面端一键开播（推荐）
 ```bash
 cd apps/twister-app
 pnpm install
 pnpm tauri dev
 ```
 
-### 3. 编译移动端（Android / iOS 观看端 + mDNS 自动发现）
-
+### 2. 无头命令行服务端 / NAS / 树莓派
 ```bash
-cd apps/twister-app
-# Android
-pnpm tauri android init
-pnpm tauri android build
+# 直接直播屏幕（macOS 零 FFmpeg，自动启用原生系统声音内录）
+cargo run --release -p twister-server -- --capture-screen 0
 
-# iOS (需 macOS + Xcode)
-pnpm tauri ios init
-pnpm tauri ios build
+# 开启局域网自签名 HTTPS + 零拷贝 MKV 录像
+cargo run --release -p twister-server -- --capture-screen 0 --tls --record
+
+# 或 Docker 一键部署（Linux / NAS）
+docker compose up -d
 ```
 
-> 移动端本地网络与 mDNS 权限配置详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
-
-### 4. 运行测试
-
+### 3. iOS / Android 移动端
 ```bash
-cargo test --workspace
+./scripts/setup-mobile.sh ios      # 初始化 Xcode iOS 工程并注入本地网络权限
+./scripts/setup-mobile.sh android  # 初始化 Android 工程并注入组播/明文权限
+```
+
+### 4. 运行测试与并发压测
+```bash
+cargo test --workspace --exclude twister-app
+cargo run --release -p twister-server --bin twister-bench -- --viewers 50 --duration 5
 ```

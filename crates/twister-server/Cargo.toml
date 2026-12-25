@@ -14,3 +14,4 @@ tracing-subscriber = { workspace = true }
 twister-capture = { path = "../twister-capture" }
 twister-core = { path = "../twister-core" }
 twister-protocol = { path = "../twister-protocol" }
+webrtc = { workspace = true }

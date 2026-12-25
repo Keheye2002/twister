@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+          - platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/twister-app/pnpm-lock.yaml
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies
+        working-directory: apps/twister-app
+        run: pnpm install
+
+      - name: Build Tauri Desktop Bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/twister-app
+          tagName: ${{ github.ref_name }}
+          releaseName: "Twister ${{ github.ref_name }}"
+          releaseBody: "Twister 跨端局域网超低延迟直播软件（Rust + Tauri v2）全平台安装包。"
+          releaseDraft: true
+          prerelease: false
+          args: "--target ${{ matrix.target }}"
+
+  build-headless-server:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: twister-server
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: twister-server
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: twister-server.exe
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build headless twister-server
+        run: cargo build --release -p twister-server --target ${{ matrix.target }}
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          tar -czf twister-server-${{ matrix.target }}.tar.gz \
+            -C target/${{ matrix.target }}/release twister-server
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/${{ matrix.target }}/release/twister-server.exe `
+            -DestinationPath twister-server-${{ matrix.target }}.zip
+
+      - name: Upload headless server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: twister-server-${{ matrix.target }}
+          path: twister-server-${{ matrix.target }}.${{ matrix.ext }}
+
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK
+        run: |
+          sdkmanager "ndk;27.0.12077973"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/twister-app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build Android APK
+        working-directory: apps/twister-app
+        run: |
+          pnpm install
+          pnpm build
+          pnpm tauri android init
+          pnpm tauri android build --apk --target aarch64
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: twister-android-aarch64-apk
+          path: apps/twister-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk

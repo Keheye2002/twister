@@ -1,0 +1,19 @@
+services:
+  twister-server:
+    build: .
+    container_name: twister-lan-live
+    # Host network mode allows LAN mDNS (_twister._tcp.local.), UDP broadcast (17891),
+    # and direct WebRTC UDP media ports without NAT port-range mapping.
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./recordings:/root/Videos/Twister
+    command:
+      - "--port"
+      - "17890"
+      - "--title"
+      - "NAS 局域网直播间"
+      # Optional: enable LAN self-signed HTTPS
+      # - "--tls"
+      # Optional: auto-record incoming streams to zero-copy MKV
+      # - "--record"
