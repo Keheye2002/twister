@@ -1,0 +1,24 @@
+[package]
+name = "twister-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures-util = { workspace = true }
+hostname = { workspace = true }
+if-addrs = { workspace = true }
+mdns-sd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+twister-protocol = { path = "../twister-protocol" }
+uuid = { workspace = true }
+webrtc = { workspace = true }

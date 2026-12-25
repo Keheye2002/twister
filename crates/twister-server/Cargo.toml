@@ -1,0 +1,16 @@
+[package]
+name = "twister-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+qrcode = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+twister-capture = { path = "../twister-capture" }
+twister-core = { path = "../twister-core" }
+twister-protocol = { path = "../twister-protocol" }
