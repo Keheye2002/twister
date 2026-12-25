@@ -36,7 +36,7 @@ fn ensure_sck_helper_path() -> Result<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
     let path = std::env::temp_dir().join(format!(
-        "twister-sck-helper-{}-{}",
+        "twister-sck-helper-v2-{}-{}",
         env!("CARGO_PKG_VERSION"),
         MACOS_SCK_HELPER_BYTES.len()
     ));
@@ -397,15 +397,18 @@ impl CapturePipeline {
             .context("missing stderr from ScreenCaptureKit helper")?;
         let mut reader = BufReader::new(sck_stderr).lines();
 
-        // Wait up to 4s for `TWISTER_SCK_GEOMETRY WxH` or permission error
-        let mut resolved_geom: Option<String> = None;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        // Wait up to 6s for first real frame `TWISTER_SCK_GEOMETRY <pixfmt> <WxH>` or permission error
+        let mut resolved_format: Option<(String, String)> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(500), reader.next_line()).await {
                 Ok(Ok(Some(line))) => {
-                    if let Some(geom) = line.strip_prefix("TWISTER_SCK_GEOMETRY ") {
-                        resolved_geom = Some(geom.trim().to_string());
-                        break;
+                    if let Some(rest) = line.strip_prefix("TWISTER_SCK_GEOMETRY ") {
+                        let mut parts = rest.trim().split_whitespace();
+                        if let (Some(pixfmt), Some(geom)) = (parts.next(), parts.next()) {
+                            resolved_format = Some((pixfmt.to_string(), geom.to_string()));
+                            break;
+                        }
                     }
                     push_log(&recent_logs, format!("[sck] {}", line)).await;
                     if line.starts_with("ERROR:") {
@@ -423,15 +426,15 @@ impl CapturePipeline {
             }
         }
 
-        let geom = match resolved_geom {
-            Some(g) => g,
+        let (pix_fmt, geom) = match resolved_format {
+            Some(pair) => pair,
             None => {
                 let _ = sck_child.kill().await;
                 let logs = recent_logs.lock().await;
                 let detail = logs
                     .back()
                     .cloned()
-                    .unwrap_or_else(|| "未能在 4 秒内初始化 macOS ScreenCaptureKit（请检查系统录屏权限）".to_string());
+                    .unwrap_or_else(|| "未能在 6 秒内收到 macOS 屏幕画面（请在 系统设置→隐私与安全性→录屏与系统录音 确认已勾选终端与 Twister）".to_string());
                 return Err(anyhow!(detail));
             }
         };
@@ -455,6 +458,7 @@ impl CapturePipeline {
             .context("failed to convert ScreenCaptureKit stdout pipe")?;
 
         let args = build_raw_pipe_ffmpeg_args(
+            &pix_fmt,
             &geom,
             fps,
             config.bitrate_kbps,
@@ -463,7 +467,7 @@ impl CapturePipeline {
             video_rtp_port,
             audio_rtp_port,
         );
-        info!(encoder, geom = %geom, ?args, "starting macOS ScreenCaptureKit -> FFmpeg RTP pipeline");
+        info!(encoder, pix_fmt = %pix_fmt, geom = %geom, ?args, "starting macOS ScreenCaptureKit -> FFmpeg RTP pipeline");
 
         let mut ff_cmd = Command::new("ffmpeg");
         ff_cmd
@@ -545,6 +549,7 @@ fn spawn_log_collector(
 
 #[cfg(target_os = "macos")]
 fn build_raw_pipe_ffmpeg_args(
+    in_pix_fmt: &str,
     geom: &str,
     fps: u32,
     bitrate_kbps: u32,
@@ -566,7 +571,7 @@ fn build_raw_pipe_ffmpeg_args(
         "-f".into(),
         "rawvideo".into(),
         "-pixel_format".into(),
-        "nv12".into(),
+        in_pix_fmt.into(),
         "-video_size".into(),
         geom.into(),
         "-framerate".into(),
