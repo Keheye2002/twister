@@ -172,6 +172,32 @@ pub const EMBEDDED_PLAYER_HTML: &str = r#"<!DOCTYPE html>
       padding: 20px;
       text-align: center;
     }
+    .announcement {
+      padding: 7px 16px;
+      background: linear-gradient(90deg, rgba(99,102,241,.22), rgba(34,211,238,.14));
+      border-bottom: 1px solid rgba(99,102,241,.3);
+      font-size: 13px;
+      color: #e0e7ff;
+    }
+    .host-tag {
+      display: inline-block;
+      padding: 1px 5px;
+      margin-right: 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 700;
+      background: linear-gradient(135deg, #6366f1, #06b6d4);
+      color: #fff;
+    }
+    .react-btn {
+      background: rgba(255,255,255,.06);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      width: 30px;
+      height: 30px;
+      cursor: pointer;
+      font-size: 15px;
+    }
     .hidden { display: none !important; }
     .stats-bar { font-size: 12px; color: var(--muted); display: flex; gap: 12px; }
   </style>
@@ -183,10 +209,12 @@ pub const EMBEDDED_PLAYER_HTML: &str = r#"<!DOCTYPE html>
       <span id="roomTitle">Twister 局域网直播</span>
     </div>
     <div class="meta">
+      <span id="likeBadge" class="badge">❤️ 0</span>
       <span id="viewerBadge" class="badge">0 人观看</span>
       <span id="bitrateBadge" class="badge">0 kbps</span>
     </div>
   </header>
+  <div id="annBar" class="announcement hidden"></div>
 
   <main>
     <section class="stage">
@@ -209,7 +237,10 @@ pub const EMBEDDED_PLAYER_HTML: &str = r#"<!DOCTYPE html>
 
       <div class="controls">
         <div class="stats-bar">
-          <span id="connState">连接中</span>
+          <button class="react-btn" onclick="sendReact('❤️')">❤️</button>
+          <button class="react-btn" onclick="sendReact('🔥')">🔥</button>
+          <button class="react-btn" onclick="sendReact('👏')">👏</button>
+          <span id="connState" style="margin-left:6px;">连接中</span>
           <span id="resStat">--</span>
         </div>
         <div style="display:flex;gap:8px;">
@@ -358,6 +389,10 @@ pub const EMBEDDED_PLAYER_HTML: &str = r#"<!DOCTYPE html>
           roomTitle.textContent = msg.payload.title;
           updateLive(msg.payload.isLive);
           viewerBadge.textContent = `${msg.payload.viewerCount} 人观看`;
+          document.getElementById('likeBadge').textContent = `❤️ ${msg.payload.likeCount || 0}`;
+          const ann = document.getElementById('annBar');
+          if (msg.payload.announcement) { ann.textContent = '📢 ' + msg.payload.announcement; ann.classList.remove('hidden'); }
+          else { ann.classList.add('hidden'); }
         } else if (msg.type === 'viewerCount') {
           viewerBadge.textContent = `${msg.payload.count} 人观看`;
         } else if (msg.type === 'streamStatus') {
@@ -368,10 +403,20 @@ pub const EMBEDDED_PLAYER_HTML: &str = r#"<!DOCTYPE html>
         } else if (msg.type === 'chatHistory') {
           chatList.innerHTML = '';
           msg.payload.forEach(m => appendChat(m, false));
+        } else if (msg.type === 'chatCleared') {
+          chatList.innerHTML = '';
+        } else if (msg.type === 'reaction') {
+          document.getElementById('likeBadge').textContent = `❤️ ${msg.payload.totalLikes}`;
         } else if (msg.type === 'chat') {
           appendChat(msg.payload, true);
         }
       };
+    }
+
+    function sendReact(emoji) {
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'reaction', payload: { emoji } }));
+      }
     }
 
     function updateLive(isLive) {
@@ -381,6 +426,12 @@ pub const EMBEDDED_PLAYER_HTML: &str = r#"<!DOCTYPE html>
     function appendChat(m, fly) {
       const div = document.createElement('div');
       div.className = 'chat-msg';
+      if (m.isHost) {
+        const tag = document.createElement('span');
+        tag.className = 'host-tag';
+        tag.textContent = '主播';
+        div.append(tag);
+      }
       const s = document.createElement('span');
       s.className = 'chat-sender';
       s.textContent = m.sender + ':';

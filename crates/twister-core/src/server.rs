@@ -20,8 +20,9 @@ use tower::Service;
 use tower_http::cors::CorsLayer;
 use tracing::{debug, info, warn};
 use twister_protocol::{
-    RoomInfo, ServerStatus, VerifyPasswordRequest, VerifyPasswordResponse, WsClientCommand,
-    WsServerEvent, DEFAULT_PORT, DEFAULT_ROOM_ID,
+    RecordingStatus, RoomInfo, ServerStatus, UpdateRoomSettingsRequest, VerifyPasswordRequest,
+    VerifyPasswordResponse, ViewerEntry, WsClientCommand, WsServerEvent, DEFAULT_PORT,
+    DEFAULT_ROOM_ID,
 };
 
 use crate::discovery::UdpBeaconBroadcaster;
@@ -172,6 +173,13 @@ impl TwisterServer {
             .route("/api/cert.pem", get(api_cert_pem))
             .route("/api/rooms", get(api_rooms))
             .route("/api/rooms/{id}/verify", post(api_verify_password))
+            .route("/api/rooms/{id}/settings", post(api_update_settings))
+            .route("/api/rooms/{id}/clear-chat", post(api_clear_chat))
+            .route("/api/rooms/{id}/viewers", get(api_list_viewers))
+            .route("/api/rooms/{id}/kick/{vid}", post(api_kick_viewer))
+            .route("/api/rooms/{id}/keyframe", post(api_force_keyframe))
+            .route("/api/rooms/{id}/recording/start", post(api_recording_start))
+            .route("/api/rooms/{id}/recording/stop", post(api_recording_stop))
             .route("/api/rooms/{id}/whip", post(api_whip_publish))
             .route("/api/rooms/{id}/whip/{sid}", delete(api_whip_delete))
             .route("/api/rooms/{id}/whep", post(api_whep_subscribe))
@@ -464,6 +472,136 @@ async fn api_verify_password(
     }
 }
 
+async fn api_update_settings(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateRoomSettingsRequest>,
+) -> Response {
+    if id != state.room.id {
+        return (StatusCode::NOT_FOUND, "room not found").into_response();
+    }
+    let token = extract_token(&headers, &query);
+    if !state.room.is_host_token(token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "host token required").into_response();
+    }
+    let updated = state.room.update_settings(req).await;
+    Json(updated).into_response()
+}
+
+async fn api_clear_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if id != state.room.id {
+        return (StatusCode::NOT_FOUND, "room not found").into_response();
+    }
+    let token = extract_token(&headers, &query);
+    if !state.room.is_host_token(token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "host token required").into_response();
+    }
+    state.room.clear_chat().await;
+    StatusCode::OK.into_response()
+}
+
+async fn api_list_viewers(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ViewerEntry>>, StatusCode> {
+    if id != state.room.id {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(state.room.list_viewers().await))
+}
+
+async fn api_kick_viewer(
+    State(state): State<AppState>,
+    Path((id, vid)): Path<(String, String)>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if id != state.room.id {
+        return StatusCode::NOT_FOUND;
+    }
+    let token = extract_token(&headers, &query);
+    if !state.room.is_host_token(token.as_deref()) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if state
+        .room
+        .kick_viewer(&vid, "你已被主播移出直播间".to_string())
+        .await
+    {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn api_force_keyframe(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if id != state.room.id {
+        return StatusCode::NOT_FOUND;
+    }
+    let token = extract_token(&headers, &query);
+    if !state.room.is_host_token(token.as_deref()) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    state.room.sfu.request_keyframe().await;
+    StatusCode::OK
+}
+
+async fn api_recording_start(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if id != state.room.id {
+        return (StatusCode::NOT_FOUND, "room not found").into_response();
+    }
+    let token = extract_token(&headers, &query);
+    if !state.room.is_host_token(token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "host token required").into_response();
+    }
+    match state.room.sfu.start_recording(None).await {
+        Ok(st) => {
+            state.room.broadcast_room_state().await;
+            Json::<RecordingStatus>(st).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("recording failed: {}", err),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_recording_stop(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if id != state.room.id {
+        return (StatusCode::NOT_FOUND, "room not found").into_response();
+    }
+    let token = extract_token(&headers, &query);
+    if !state.room.is_host_token(token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "host token required").into_response();
+    }
+    let st = state.room.sfu.stop_recording().await;
+    state.room.broadcast_room_state().await;
+    Json::<RecordingStatus>(st).into_response()
+}
+
 async fn api_whip_publish(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -586,8 +724,10 @@ async fn ws_room_handler(
 async fn handle_ws_connection(socket: WebSocket, room: Arc<RoomState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = room.events_tx.subscribe();
+    let (viewer_id, mut kick_rx) = room.register_viewer("局域网观众".to_string()).await;
+    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<WsServerEvent>(16);
 
-    // Send initial room state and chat history
+    // Send initial room state, viewer list, and chat history
     let initial_info = room.info().await;
     if let Ok(json) = serde_json::to_string(&WsServerEvent::RoomState(initial_info)) {
         let _ = ws_tx.send(Message::Text(json.into())).await;
@@ -596,13 +736,39 @@ async fn handle_ws_connection(socket: WebSocket, room: Arc<RoomState>) {
     if let Ok(json) = serde_json::to_string(&WsServerEvent::ChatHistory(history)) {
         let _ = ws_tx.send(Message::Text(json.into())).await;
     }
+    let roster = room.list_viewers().await;
+    if let Ok(json) = serde_json::to_string(&WsServerEvent::ViewerList(roster)) {
+        let _ = ws_tx.send(Message::Text(json.into())).await;
+    }
 
     let send_task = tokio::spawn(async move {
-        while let Ok(event) = rx.recv().await {
-            if let Ok(json) = serde_json::to_string(&event) {
-                if ws_tx.send(Message::Text(json.into())).await.is_err() {
+        loop {
+            tokio::select! {
+                Ok(event) = rx.recv() => {
+                    if let Ok(json) = serde_json::to_string(&event) {
+                        if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Some(direct_ev) = direct_rx.recv() => {
+                    let is_kick = matches!(direct_ev, WsServerEvent::Kicked { .. });
+                    if let Ok(json) = serde_json::to_string(&direct_ev) {
+                        let _ = ws_tx.send(Message::Text(json.into())).await;
+                    }
+                    if is_kick {
+                        let _ = ws_tx.close().await;
+                        break;
+                    }
+                }
+                Ok(reason) = &mut kick_rx => {
+                    if let Ok(json) = serde_json::to_string(&WsServerEvent::Kicked { reason }) {
+                        let _ = ws_tx.send(Message::Text(json.into())).await;
+                    }
+                    let _ = ws_tx.close().await;
                     break;
                 }
+                else => break,
             }
         }
     });
@@ -611,14 +777,27 @@ async fn handle_ws_connection(socket: WebSocket, room: Arc<RoomState>) {
         if let Message::Text(text) = msg {
             if let Ok(cmd) = serde_json::from_str::<WsClientCommand>(&text) {
                 match cmd {
+                    WsClientCommand::Join { nickname } => {
+                        room.rename_viewer(&viewer_id, nickname).await;
+                    }
                     WsClientCommand::Chat {
                         sender,
                         content,
                         color,
                     } => {
                         if !content.trim().is_empty() {
-                            room.push_chat(sender, content, color).await;
+                            if let Err(err_msg) = room
+                                .push_chat_from_viewer(&viewer_id, sender, content, color)
+                                .await
+                            {
+                                let _ = direct_tx
+                                    .send(WsServerEvent::Error { message: err_msg })
+                                    .await;
+                            }
                         }
+                    }
+                    WsClientCommand::Reaction { emoji } => {
+                        room.push_reaction(emoji);
                     }
                     WsClientCommand::Ping => {}
                 }
@@ -627,4 +806,5 @@ async fn handle_ws_connection(socket: WebSocket, room: Arc<RoomState>) {
     }
 
     send_task.abort();
+    room.unregister_viewer(&viewer_id).await;
 }

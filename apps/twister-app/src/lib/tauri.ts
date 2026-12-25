@@ -2,11 +2,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AudioDeviceInfo,
+  CaptureConfig,
   CaptureSourceInfo,
+  ChatMessage,
   DiscoveredHost,
   PlatformCapabilities,
+  RecordingStatus,
+  RoomInfo,
   ServerStatus,
   StartHostRequest,
+  UpdateRoomSettingsRequest,
+  ViewerEntry,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -63,6 +69,43 @@ export async function listAudioDevices(): Promise<AudioDeviceInfo[]> {
 
 export async function startHosting(req: StartHostRequest): Promise<ServerStatus> {
   return invoke<ServerStatus>("start_hosting", { req });
+}
+
+export async function switchCaptureSource(capture: CaptureConfig): Promise<ServerStatus> {
+  return invoke<ServerStatus>("switch_capture_source", { capture });
+}
+
+export async function startRecording(): Promise<RecordingStatus> {
+  return invoke<RecordingStatus>("start_recording");
+}
+
+export async function stopRecording(): Promise<RecordingStatus> {
+  return invoke<RecordingStatus>("stop_recording");
+}
+
+export async function updateRoomSettings(req: UpdateRoomSettingsRequest): Promise<RoomInfo> {
+  return invoke<RoomInfo>("update_room_settings", { req });
+}
+
+export async function clearRoomChat(): Promise<void> {
+  return invoke<void>("clear_room_chat");
+}
+
+export async function sendHostChat(content: string): Promise<ChatMessage> {
+  return invoke<ChatMessage>("send_host_chat", { content });
+}
+
+export async function listRoomViewers(): Promise<ViewerEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ViewerEntry[]>("list_room_viewers");
+}
+
+export async function kickRoomViewer(viewerId: string): Promise<boolean> {
+  return invoke<boolean>("kick_room_viewer", { viewerId });
+}
+
+export async function forceKeyframe(): Promise<void> {
+  return invoke<void>("force_keyframe");
 }
 
 export async function stopHosting(): Promise<void> {

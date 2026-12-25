@@ -6,12 +6,14 @@ use qrcode::QrCode;
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 use tokio::sync::Mutex;
-use tracing::warn;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tracing::info;
+use tracing::warn;
 use twister_core::{detect_lan_ips, local_hostname, LanDiscoveryScanner};
 use twister_protocol::{
-    AudioDeviceInfo, CaptureSourceInfo, DiscoveredHost, ServerStatus, StartHostRequest,
+    AudioDeviceInfo, CaptureConfig, CaptureSourceInfo, ChatMessage, DiscoveredHost,
+    RecordingStatus, RoomInfo, ServerStatus, StartHostRequest, UpdateRoomSettingsRequest,
+    ViewerEntry,
 };
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -203,6 +205,213 @@ async fn start_hosting(
     }
 }
 
+/// Hot-swap the active desktop capture source while live without disconnecting any viewer!
+#[tauri::command]
+async fn switch_capture_source(
+    capture: CaptureConfig,
+    state: State<'_, AppState>,
+) -> Result<ServerStatus, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (capture, state);
+        Err("移动端不支持热切换桌面采集源".to_string())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let server = {
+            let guard = state.server.lock().await;
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "直播服务未启动".to_string())?
+        };
+
+        if let Some(old_cap) = state.capture.lock().await.take() {
+            old_cap.stop().await;
+        }
+
+        server
+            .room()
+            .update_stream_meta(
+                capture.width,
+                capture.height,
+                capture.fps,
+                capture.bitrate_kbps,
+            )
+            .await;
+
+        if capture.source_kind != CaptureSourceKind::ObsWhip {
+            let pipeline = CapturePipeline::start(
+                &capture,
+                server.local_rtp_video_port(),
+                server.local_rtp_audio_port(),
+            )
+            .await
+            .map_err(|e| format!("切换采集源失败: {}", e))?;
+            info!(
+                encoder = pipeline.encoder(),
+                kind = ?capture.source_kind,
+                "live capture source hot-swapped seamlessly"
+            );
+            *state.capture.lock().await = Some(pipeline);
+        }
+
+        Ok(server.status_for_host().await)
+    }
+}
+
+#[tauri::command]
+async fn start_recording(state: State<'_, AppState>) -> Result<RecordingStatus, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = state;
+        Err("移动端不支持服务端录像".to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let server = state
+            .server
+            .lock()
+            .await
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "请先开播再启动录像".to_string())?;
+        let st = server
+            .room()
+            .sfu
+            .start_recording(None)
+            .await
+            .map_err(|e| format!("启动录像失败: {}", e))?;
+        server.room().broadcast_room_state().await;
+        Ok(st)
+    }
+}
+
+#[tauri::command]
+async fn stop_recording(state: State<'_, AppState>) -> Result<RecordingStatus, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = state;
+        Ok(RecordingStatus::default())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let Some(server) = state.server.lock().await.as_ref().cloned() else {
+            return Ok(RecordingStatus::default());
+        };
+        let st = server.room().sfu.stop_recording().await;
+        server.room().broadcast_room_state().await;
+        Ok(st)
+    }
+}
+
+#[tauri::command]
+async fn update_room_settings(
+    req: UpdateRoomSettingsRequest,
+    state: State<'_, AppState>,
+) -> Result<RoomInfo, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (req, state);
+        Err("仅主播端可修改房间设置".to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let server = state
+            .server
+            .lock()
+            .await
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "直播服务未启动".to_string())?;
+        Ok(server.room().update_settings(req).await)
+    }
+}
+
+#[tauri::command]
+async fn clear_room_chat(state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(server) = state.server.lock().await.as_ref().cloned() {
+            server.room().clear_chat().await;
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = state;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_host_chat(content: String, state: State<'_, AppState>) -> Result<ChatMessage, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (content, state);
+        Err("仅主播端可发送主播弹幕".to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let server = state
+            .server
+            .lock()
+            .await
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "直播服务未启动".to_string())?;
+        Ok(server.room().push_host_chat(content).await)
+    }
+}
+
+#[tauri::command]
+async fn list_room_viewers(state: State<'_, AppState>) -> Result<Vec<ViewerEntry>, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(server) = state.server.lock().await.as_ref().cloned() {
+            return Ok(server.room().list_viewers().await);
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = state;
+    }
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+async fn kick_room_viewer(viewer_id: String, state: State<'_, AppState>) -> Result<bool, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(server) = state.server.lock().await.as_ref().cloned() {
+            return Ok(server
+                .room()
+                .kick_viewer(&viewer_id, "你已被主播移出直播间".to_string())
+                .await);
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (viewer_id, state);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+async fn force_keyframe(state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(server) = state.server.lock().await.as_ref().cloned() {
+            server.room().sfu.request_keyframe().await;
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = state;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn stop_hosting(state: State<'_, AppState>) -> Result<(), String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -385,6 +594,15 @@ pub fn run() {
             list_audio_devices,
             generate_qr_svg,
             start_hosting,
+            switch_capture_source,
+            start_recording,
+            stop_recording,
+            update_room_settings,
+            clear_room_chat,
+            send_host_chat,
+            list_room_viewers,
+            kick_room_viewer,
+            force_keyframe,
             stop_hosting,
             get_host_status,
             get_capture_logs,

@@ -12,6 +12,27 @@ pub const UDP_DISCOVERY_PORT: u16 = 17891;
 /// Default room identifier for single-room one-click hosting.
 pub const DEFAULT_ROOM_ID: &str = "live";
 
+/// Live server-side zero-copy recording status.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStatus {
+    pub active: bool,
+    pub file_path: Option<String>,
+    pub bytes_written: u64,
+    pub video_frames: u64,
+    pub audio_frames: u64,
+    pub duration_secs: u64,
+}
+
+/// Connected viewer entry for host moderation roster.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerEntry {
+    pub id: String,
+    pub nickname: String,
+    pub joined_at_ms: i64,
+}
+
 /// Metadata describing an active streaming room on a Twister server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,10 +48,24 @@ pub struct RoomInfo {
     pub bitrate_kbps: u32,
     pub viewer_count: usize,
     pub started_at: Option<i64>,
+    #[serde(default)]
+    pub announcement: Option<String>,
+    #[serde(default = "default_true")]
+    pub chat_enabled: bool,
+    #[serde(default)]
+    pub slow_mode_secs: u32,
+    #[serde(default)]
+    pub like_count: u64,
+    #[serde(default)]
+    pub recording: RecordingStatus,
     pub whip_url: String,
     pub whep_url: String,
     pub watch_url: String,
     pub ws_url: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// A Twister host discovered on the local area network via mDNS or UDP broadcast.
@@ -110,7 +145,17 @@ pub struct ChatMessage {
     pub sender: String,
     pub content: String,
     pub color: String,
+    #[serde(default)]
+    pub is_host: bool,
     pub timestamp_ms: i64,
+}
+
+/// Live audience reaction burst event (heart/fire/clap).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionEvent {
+    pub emoji: String,
+    pub total_likes: u64,
 }
 
 /// Events pushed from server to clients over WebSocket `/ws/rooms/{id}`.
@@ -120,9 +165,13 @@ pub enum WsServerEvent {
     RoomState(RoomInfo),
     ChatHistory(Vec<ChatMessage>),
     Chat(ChatMessage),
+    ChatCleared,
+    Reaction(ReactionEvent),
     ViewerCount { count: usize },
+    ViewerList(Vec<ViewerEntry>),
     StreamStatus { is_live: bool },
     Stats(StreamStats),
+    Kicked { reason: String },
     Error { message: String },
 }
 
@@ -130,12 +179,29 @@ pub enum WsServerEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "camelCase")]
 pub enum WsClientCommand {
+    Join {
+        nickname: String,
+    },
     Chat {
         sender: String,
         content: String,
         color: Option<String>,
     },
+    Reaction {
+        emoji: String,
+    },
     Ping,
+}
+
+/// Host room settings update request (can be changed live without restarting stream).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateRoomSettingsRequest {
+    pub title: Option<String>,
+    /// `Some("")` clears the announcement; `Some(text)` sets it; `None` leaves unchanged.
+    pub announcement: Option<String>,
+    pub chat_enabled: Option<bool>,
+    pub slow_mode_secs: Option<u32>,
 }
 
 /// Password verification request/response.

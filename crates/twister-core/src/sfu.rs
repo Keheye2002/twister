@@ -8,8 +8,10 @@ use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
-use twister_protocol::{IngestMode, StreamStats};
+use twister_protocol::{IngestMode, RecordingStatus, StreamStats};
 use uuid::Uuid;
+
+use crate::recorder::MkvRecorder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use webrtc::api::setting_engine::SettingEngine;
@@ -42,6 +44,8 @@ pub struct SfuEngine {
     local_rtp_audio_port: u16,
     viewers: Arc<RwLock<HashMap<String, Arc<RTCPeerConnection>>>>,
     whip_publisher: Arc<Mutex<Option<WhipPublisher>>>,
+    recorder: Arc<Mutex<Option<MkvRecorder>>>,
+    recording_active: Arc<AtomicBool>,
     stats: Arc<SfuAtomicStats>,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -124,6 +128,8 @@ impl SfuEngine {
         let local_rtp_audio_port = audio_udp.local_addr()?.port();
 
         let stats = Arc::new(SfuAtomicStats::new());
+        let recorder: Arc<Mutex<Option<MkvRecorder>>> = Arc::new(Mutex::new(None));
+        let recording_active = Arc::new(AtomicBool::new(false));
 
         let engine = Arc::new(Self {
             api,
@@ -133,6 +139,8 @@ impl SfuEngine {
             local_rtp_audio_port,
             viewers: Arc::new(RwLock::new(HashMap::new())),
             whip_publisher: Arc::new(Mutex::new(None)),
+            recorder: Arc::clone(&recorder),
+            recording_active: Arc::clone(&recording_active),
             stats: Arc::clone(&stats),
             bg_tasks: Mutex::new(Vec::new()),
         });
@@ -140,6 +148,8 @@ impl SfuEngine {
         // Spawn local UDP RTP video ingest forwarder
         let vt = Arc::clone(&video_track);
         let st_v = Arc::clone(&stats);
+        let rec_v = Arc::clone(&recorder);
+        let rec_v_flag = Arc::clone(&recording_active);
         let video_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             loop {
@@ -150,6 +160,11 @@ impl SfuEngine {
                             st_v.video_packets.fetch_add(1, Ordering::Relaxed);
                             st_v.video_bytes.fetch_add(n as u64, Ordering::Relaxed);
                             st_v.last_video_ms.store(now_ms(), Ordering::Relaxed);
+                            if rec_v_flag.load(Ordering::Relaxed) {
+                                if let Some(rec) = rec_v.lock().await.as_mut() {
+                                    rec.push_video_rtp(&pkt);
+                                }
+                            }
                             if let Err(err) = vt.write_rtp(&pkt).await {
                                 if err.to_string().contains("closed") {
                                     break;
@@ -169,6 +184,8 @@ impl SfuEngine {
         // Spawn local UDP RTP audio ingest forwarder
         let at = Arc::clone(&audio_track);
         let st_a = Arc::clone(&stats);
+        let rec_a = Arc::clone(&recorder);
+        let rec_a_flag = Arc::clone(&recording_active);
         let audio_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 16384];
             loop {
@@ -178,6 +195,11 @@ impl SfuEngine {
                         if let Ok(pkt) = RtpPacket::unmarshal(&mut slice) {
                             st_a.audio_packets.fetch_add(1, Ordering::Relaxed);
                             st_a.audio_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            if rec_a_flag.load(Ordering::Relaxed) {
+                                if let Some(rec) = rec_a.lock().await.as_mut() {
+                                    rec.push_audio_rtp(&pkt);
+                                }
+                            }
                             if let Err(err) = at.write_rtp(&pkt).await {
                                 if err.to_string().contains("closed") {
                                     break;
@@ -300,6 +322,8 @@ impl SfuEngine {
         let stats = Arc::clone(&self.stats);
         let pc_for_pli = Arc::clone(&pc);
         let ssrc_holder = Arc::clone(&video_ssrc);
+        let rec_whip = Arc::clone(&self.recorder);
+        let rec_whip_flag = Arc::clone(&self.recording_active);
 
         pc.on_track(Box::new(move |track, _receiver, _transceiver| {
             let video_track = Arc::clone(&video_track);
@@ -307,6 +331,8 @@ impl SfuEngine {
             let stats = Arc::clone(&stats);
             let pc_pli = Arc::clone(&pc_for_pli);
             let ssrc_holder = Arc::clone(&ssrc_holder);
+            let rec_whip = Arc::clone(&rec_whip);
+            let rec_whip_flag = Arc::clone(&rec_whip_flag);
 
             Box::pin(async move {
                 let kind = track.kind();
@@ -344,6 +370,11 @@ impl SfuEngine {
                             stats.video_packets.fetch_add(1, Ordering::Relaxed);
                             stats.video_bytes.fetch_add(pkt_len, Ordering::Relaxed);
                             stats.last_video_ms.store(now_ms(), Ordering::Relaxed);
+                            if rec_whip_flag.load(Ordering::Relaxed) {
+                                if let Some(rec) = rec_whip.lock().await.as_mut() {
+                                    rec.push_video_rtp(&rtp);
+                                }
+                            }
                             if video_track.write_rtp(&rtp).await.is_err() {
                                 break;
                             }
@@ -351,6 +382,11 @@ impl SfuEngine {
                         RTPCodecType::Audio => {
                             stats.audio_packets.fetch_add(1, Ordering::Relaxed);
                             stats.audio_bytes.fetch_add(pkt_len, Ordering::Relaxed);
+                            if rec_whip_flag.load(Ordering::Relaxed) {
+                                if let Some(rec) = rec_whip.lock().await.as_mut() {
+                                    rec.push_audio_rtp(&rtp);
+                                }
+                            }
                             if audio_track.write_rtp(&rtp).await.is_err() {
                                 break;
                             }
@@ -536,7 +572,43 @@ impl SfuEngine {
         }
     }
 
+    pub async fn start_recording(
+        &self,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<RecordingStatus> {
+        let mut guard = self.recorder.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.status());
+        }
+        let target = path.unwrap_or_else(MkvRecorder::default_output_path);
+        let rec = MkvRecorder::start(target)?;
+        let st = rec.status();
+        *guard = Some(rec);
+        self.recording_active.store(true, Ordering::Relaxed);
+        drop(guard);
+        self.request_keyframe().await;
+        Ok(st)
+    }
+
+    pub async fn stop_recording(&self) -> RecordingStatus {
+        self.recording_active.store(false, Ordering::Relaxed);
+        if let Some(rec) = self.recorder.lock().await.take() {
+            rec.finish()
+        } else {
+            RecordingStatus::default()
+        }
+    }
+
+    pub async fn recording_status(&self) -> RecordingStatus {
+        if let Some(rec) = self.recorder.lock().await.as_ref() {
+            rec.status()
+        } else {
+            RecordingStatus::default()
+        }
+    }
+
     pub async fn shutdown(&self) {
+        let _ = self.stop_recording().await;
         for task in self.bg_tasks.lock().await.drain(..) {
             task.abort();
         }

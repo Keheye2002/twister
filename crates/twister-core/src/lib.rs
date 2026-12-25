@@ -3,6 +3,8 @@ pub mod mdns;
 pub mod network;
 
 #[cfg(feature = "server")]
+pub mod recorder;
+#[cfg(feature = "server")]
 pub mod room;
 #[cfg(feature = "server")]
 pub mod server;

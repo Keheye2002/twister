@@ -53,6 +53,10 @@ struct Cli {
     #[arg(long, default_value_t = true)]
     system_audio: bool,
 
+    /// 开播时自动开启零拷贝 MKV 本地录像（保存至 ~/Movies/Twister 或 ~/Videos/Twister）
+    #[arg(long, default_value_t = false)]
+    record: bool,
+
     /// 推流宽度
     #[arg(long, default_value_t = 1920)]
     width: u32,
@@ -139,6 +143,11 @@ async fn main() -> Result<()> {
         .await?;
         info!(encoder = pipeline.encoder(), "本地采集推流已启动");
         capture_handle = Some(pipeline);
+    }
+
+    if cli.record {
+        let rec = server.room().sfu.start_recording(None).await?;
+        info!(path = ?rec.file_path, "零拷贝 MKV 本地录像已自动开启");
     }
 
     let status = server.status().await;

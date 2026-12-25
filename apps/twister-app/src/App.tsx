@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
 import { HostStudio } from "./components/HostStudio";
+import { IconBroadcast, IconRadar, TwisterLogo } from "./components/Icons";
 import { LobbyView } from "./components/LobbyView";
 import { WatchView } from "./components/WatchView";
 import {
   getDiscoveredHosts,
+  getHostStatus,
   getPlatformCapabilities,
+  onHostStopped,
   onLanHostsUpdated,
   refreshLanDiscovery,
 } from "./lib/tauri";
@@ -23,6 +26,7 @@ export function App() {
     lanIps: [],
   });
   const [hosts, setHosts] = useState<DiscoveredHost[]>([]);
+  const [isHostingLive, setIsHostingLive] = useState(false);
   const [watchTarget, setWatchTarget] = useState<{ baseUrl: string; roomId: string } | null>(
     null
   );
@@ -30,14 +34,20 @@ export function App() {
   useEffect(() => {
     getPlatformCapabilities().then(setCaps);
     getDiscoveredHosts().then(setHosts);
+    getHostStatus().then((st) => setIsHostingLive(!!st?.running));
 
-    let unlisten: (() => void) | null = null;
+    let unlistenHosts: (() => void) | null = null;
+    let unlistenStop: (() => void) | null = null;
     onLanHostsUpdated((list) => setHosts(list)).then((fn) => {
-      unlisten = fn;
+      unlistenHosts = fn;
+    });
+    onHostStopped(() => setIsHostingLive(false)).then((fn) => {
+      unlistenStop = fn;
     });
 
     return () => {
-      unlisten?.();
+      unlistenHosts?.();
+      unlistenStop?.();
     };
   }, []);
 
@@ -51,9 +61,11 @@ export function App() {
       {tab !== "watch" && (
         <header className="top-nav">
           <div className="brand" onClick={() => setTab("lobby")}>
-            <span className="brand-logo">🌀</span>
-            <span>Twister</span>
-            <span className="version-tag">LAN Live · Rust</span>
+            <TwisterLogo size={28} />
+            <div className="brand-text">
+              <span className="brand-name">Twister</span>
+              <span className="brand-tag">LAN STUDIO</span>
+            </div>
           </div>
 
           <nav className="nav-tabs">
@@ -61,20 +73,30 @@ export function App() {
               className={`nav-tab ${tab === "lobby" ? "active" : ""}`}
               onClick={() => setTab("lobby")}
             >
-              局域网大厅 ({hosts.length})
+              <IconRadar size={15} />
+              <span>局域网大厅</span>
+              {hosts.length > 0 && <span className="tab-count">{hosts.length}</span>}
             </button>
             {caps.isDesktop && (
               <button
                 className={`nav-tab ${tab === "host" ? "active" : ""}`}
                 onClick={() => setTab("host")}
               >
-                一键开播
+                <IconBroadcast size={15} />
+                <span>主播导播台</span>
+                {isHostingLive && <span className="live-dot-mini" />}
               </button>
             )}
           </nav>
 
           <div className="nav-right">
-            <span className="pill">{caps.os}</span>
+            {isHostingLive && tab !== "host" && (
+              <button className="live-chip-btn" onClick={() => setTab("host")}>
+                <span className="dot" />
+                正在直播中
+              </button>
+            )}
+            <span className="pill os-pill">{caps.os}</span>
           </div>
         </header>
       )}
@@ -91,7 +113,11 @@ export function App() {
         )}
 
         {tab === "host" && (
-          <HostStudio caps={caps} onWatchSelf={openWatch} />
+          <HostStudio
+            caps={caps}
+            onWatchSelf={openWatch}
+            onHostingStateChange={setIsHostingLive}
+          />
         )}
 
         {tab === "watch" && watchTarget && (

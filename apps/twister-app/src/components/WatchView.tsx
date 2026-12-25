@@ -1,6 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { WhepPlayer } from "../lib/whep";
 import type { ChatMessage, PlaybackMetrics, RoomInfo, ServerStatus } from "../types";
+import {
+  IconArrowLeft,
+  IconChat,
+  IconFullscreen,
+  IconMegaphone,
+  IconPiP,
+  IconUsers,
+  IconVolume,
+} from "./Icons";
 
 interface WatchViewProps {
   baseUrl: string;
@@ -15,7 +24,14 @@ interface FloatingDanmaku {
   topPct: number;
 }
 
+interface FloatingReaction {
+  id: string;
+  emoji: string;
+  rightPct: number;
+}
+
 const DANMAKU_COLORS = ["#ffffff", "#38bdf8", "#4ade80", "#facc15", "#fb7185", "#c084fc"];
+const REACTIONS = ["❤️", "🔥", "👏", "🎉"];
 
 export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
   const [room, setRoom] = useState<RoomInfo | null>(null);
@@ -23,9 +39,11 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [token, setToken] = useState<string | null>(null);
+  const [kickedReason, setKickedReason] = useState<string | null>(null);
 
   const [connState, setConnState] = useState("初始化中");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [chatNotice, setChatNotice] = useState<string | null>(null);
   const [reconnectingIn, setReconnectingIn] = useState<number | null>(null);
   const [metrics, setMetrics] = useState<PlaybackMetrics | null>(null);
   const [muted, setMuted] = useState(true);
@@ -33,6 +51,8 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
   const [showChat, setShowChat] = useState(true);
   const [wakeLocked, setWakeLocked] = useState(false);
   const [floating, setFloating] = useState<FloatingDanmaku[]>([]);
+  const [reactions, setReactions] = useState<FloatingReaction[]>([]);
+  const [likeCount, setLikeCount] = useState(0);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [nick, setNick] = useState("局域网观众");
   const [draft, setDraft] = useState("");
@@ -50,10 +70,11 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
   const unmountedRef = useRef(false);
   const activeRoomIdRef = useRef(roomId);
   const activeTokenRef = useRef<string | null>(null);
+  const danmakuOnRef = useRef(danmakuOn);
+  danmakuOnRef.current = danmakuOn;
 
   const cleanBase = baseUrl.replace(/\/$/, "");
 
-  // Keep mobile / tablet screen awake while watching
   useEffect(() => {
     let active = true;
     const requestWakeLock = async () => {
@@ -74,15 +95,11 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
         setWakeLocked(false);
       }
     };
-
     requestWakeLock();
     const onVis = () => {
-      if (document.visibilityState === "visible") {
-        requestWakeLock();
-      }
+      if (document.visibilityState === "visible") requestWakeLock();
     };
     document.addEventListener("visibilitychange", onVis);
-
     return () => {
       active = false;
       document.removeEventListener("visibilitychange", onVis);
@@ -95,6 +112,7 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
     unmountedRef.current = false;
     retryAttemptRef.current = 0;
     setErrorMsg(null);
+    setKickedReason(null);
     setReconnectingIn(null);
 
     fetch(`${cleanBase}/api/info`)
@@ -105,6 +123,7 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
       .then((info) => {
         if (unmountedRef.current) return;
         setRoom(info.room);
+        setLikeCount(info.room.likeCount || 0);
         activeRoomIdRef.current = info.room.id;
         if (info.room.hasPassword) {
           setNeedsAuth(true);
@@ -139,8 +158,16 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
     }
   };
 
+  const spawnReactionBubble = (emoji: string) => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setReactions((prev) => [...prev.slice(-18), { id, emoji, rightPct: 6 + Math.random() * 14 }]);
+    window.setTimeout(() => {
+      setReactions((prev) => prev.filter((r) => r.id !== id));
+    }, 2200);
+  };
+
   const scheduleWhepReconnect = () => {
-    if (unmountedRef.current || retryTimerRef.current !== null) return;
+    if (unmountedRef.current || retryTimerRef.current !== null || kickedReason) return;
     const delays = [1500, 3000, 5000];
     const delayMs = delays[Math.min(retryAttemptRef.current, delays.length - 1)];
     retryAttemptRef.current += 1;
@@ -205,12 +232,14 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
     const ws = new WebSocket(`${wsBase}/ws/rooms/${rid}${q}`);
     wsRef.current = ws;
 
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: "join", payload: { nickname: nick || "局域网观众" } }));
+    };
+
     ws.onclose = () => {
-      if (unmountedRef.current) return;
+      if (unmountedRef.current || kickedReason) return;
       wsRetryTimerRef.current = window.setTimeout(() => {
-        if (!unmountedRef.current) {
-          connectWs(rid, authTok);
-        }
+        if (!unmountedRef.current) connectWs(rid, authTok);
       }, 3000);
     };
 
@@ -219,21 +248,35 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
         const msg = JSON.parse(ev.data);
         if (msg.type === "roomState") {
           setRoom(msg.payload);
+          setLikeCount(msg.payload.likeCount || 0);
         } else if (msg.type === "viewerCount") {
           setRoom((prev) => (prev ? { ...prev, viewerCount: msg.payload.count } : prev));
         } else if (msg.type === "streamStatus") {
           setRoom((prev) => (prev ? { ...prev, isLive: msg.payload.isLive } : prev));
         } else if (msg.type === "chatHistory") {
           setMessages(msg.payload);
+        } else if (msg.type === "chatCleared") {
+          setMessages([]);
+        } else if (msg.type === "reaction") {
+          setLikeCount(msg.payload.totalLikes);
+          spawnReactionBubble(msg.payload.emoji);
+        } else if (msg.type === "kicked") {
+          setKickedReason(msg.payload.reason || "你已被主播移出直播间");
+          clearTimers();
+          playerRef.current?.disconnect();
+          ws.close();
+        } else if (msg.type === "error") {
+          setChatNotice(msg.payload.message);
+          window.setTimeout(() => setChatNotice(null), 2600);
         } else if (msg.type === "chat") {
           const item: ChatMessage = msg.payload;
           setMessages((prev) => [...prev.slice(-100), item]);
-          if (danmakuOn) {
+          if (danmakuOnRef.current) {
             const dm: FloatingDanmaku = {
               id: item.id,
-              text: item.content,
-              color: item.color || "#ffffff",
-              topPct: 8 + Math.random() * 68,
+              text: item.isHost ? `[主播] ${item.content}` : item.content,
+              color: item.isHost ? "#22d3ee" : item.color || "#ffffff",
+              topPct: 10 + Math.random() * 64,
             };
             setFloating((prev) => [...prev, dm]);
             window.setTimeout(() => {
@@ -242,7 +285,7 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
           }
         }
       } catch {
-        // ignore malformed frames
+        // ignore
       }
     };
   };
@@ -283,12 +326,18 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
     setDraft("");
   };
 
+  const sendReaction = (emoji: string) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "reaction", payload: { emoji } }));
+    } else {
+      spawnReactionBubble(emoji);
+    }
+  };
+
   const toggleMute = () => {
     const next = !muted;
     setMuted(next);
-    if (videoRef.current) {
-      videoRef.current.muted = next;
-    }
+    if (videoRef.current) videoRef.current.muted = next;
   };
 
   const togglePiP = async () => {
@@ -299,26 +348,25 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
         await videoRef.current.requestPictureInPicture();
       }
     } catch {
-      // PiP may be unsupported on current WebView
+      // ignore
     }
   };
 
   const toggleFullscreen = () => {
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    } else {
-      stageRef.current?.requestFullscreen?.().catch(() => {});
-    }
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else stageRef.current?.requestFullscreen?.().catch(() => {});
   };
 
   const canPiP = typeof document !== "undefined" && !!document.pictureInPictureEnabled;
+  const chatAllowed = room?.chatEnabled ?? true;
 
   return (
     <div className="watch-layout">
       <div className="watch-topbar">
         <div className="watch-left">
-          <button className="btn sm" onClick={onBack}>
-            ← 大厅
+          <button className="btn ghost sm" onClick={onBack}>
+            <IconArrowLeft size={14} />
+            <span>大厅</span>
           </button>
           <span className={`live-pill ${room?.isLive ? "on" : ""}`}>
             <span className="dot" />
@@ -337,9 +385,19 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
             <span className="pill ok">RTT {metrics.rttMs}ms</span>
           )}
           {wakeLocked && <span className="pill">常亮</span>}
-          <span className="pill">{room?.viewerCount ?? 0} 人在线</span>
+          <span className="pill">
+            <IconUsers size={12} /> {room?.viewerCount ?? 0}
+          </span>
+          <span className="pill">❤️ {likeCount}</span>
         </div>
       </div>
+
+      {room?.announcement && (
+        <div className="announcement-bar">
+          <IconMegaphone size={14} />
+          <span>{room.announcement}</span>
+        </div>
+      )}
 
       <div className={`watch-body ${showChat ? "" : "no-chat"}`}>
         <div className="watch-stage" ref={stageRef}>
@@ -366,9 +424,28 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
             </div>
           )}
 
-          {needsAuth && (
+          <div className="reaction-layer">
+            {reactions.map((r) => (
+              <div key={r.id} className="reaction-float" style={{ right: `${r.rightPct}%` }}>
+                {r.emoji}
+              </div>
+            ))}
+          </div>
+
+          {kickedReason && (
             <div className="stage-overlay">
-              <form className="card auth-box" onSubmit={handleUnlock}>
+              <div className="glass-card auth-box" style={{ textAlign: "center" }}>
+                <h3>{kickedReason}</h3>
+                <button className="btn primary" onClick={onBack}>
+                  返回大厅
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!kickedReason && needsAuth && (
+            <div className="stage-overlay">
+              <form className="glass-card auth-box" onSubmit={handleUnlock}>
                 <h3>该直播间需要密码</h3>
                 <input
                   className="input"
@@ -385,7 +462,7 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
             </div>
           )}
 
-          {!needsAuth && (errorMsg || connState !== "connected") && (
+          {!kickedReason && !needsAuth && (errorMsg || connState !== "connected") && (
             <div className="stage-overlay subtle">
               <div>
                 {errorMsg || `状态: ${connState}`}
@@ -404,24 +481,38 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
           )}
 
           <div className="stage-controls">
-            <span className="muted">WebRTC · {connState}</span>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button className="btn sm" onClick={toggleMute}>
-                {muted ? "🔇 开声" : "🔊 静音"}
+            <div className="reaction-bar">
+              {REACTIONS.map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  className="reaction-btn"
+                  onClick={() => sendReaction(emoji)}
+                  title="互动点赞"
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+            <div className="badge-group">
+              <button className="btn ghost sm" onClick={toggleMute}>
+                <IconVolume muted={muted} size={14} />
+                <span>{muted ? "开声" : "静音"}</span>
               </button>
-              <button className="btn sm" onClick={() => setDanmakuOn((v) => !v)}>
-                弹幕: {danmakuOn ? "开" : "关"}
+              <button className="btn ghost sm" onClick={() => setDanmakuOn((v) => !v)}>
+                弹幕 {danmakuOn ? "开" : "关"}
               </button>
-              <button className="btn sm" onClick={() => setShowChat((v) => !v)}>
-                {showChat ? "隐藏聊天" : "聊天"}
+              <button className="btn ghost sm" onClick={() => setShowChat((v) => !v)}>
+                <IconChat size={14} />
+                <span>{showChat ? "收起" : "聊天"}</span>
               </button>
               {canPiP && (
-                <button className="btn sm" onClick={togglePiP}>
-                  画中画
+                <button className="btn ghost sm" onClick={togglePiP}>
+                  <IconPiP size={14} />
                 </button>
               )}
-              <button className="btn sm" onClick={toggleFullscreen}>
-                全屏
+              <button className="btn ghost sm" onClick={toggleFullscreen}>
+                <IconFullscreen size={14} />
               </button>
             </div>
           </div>
@@ -430,18 +521,28 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
         {showChat && (
           <aside className="chat-sidebar">
             <div className="chat-top">
-              <span>实时弹幕 / 聊天</span>
+              <span>实时弹幕</span>
               <input
                 className="input nick-input"
                 value={nick}
                 onChange={(e) => setNick(e.target.value)}
+                onBlur={() => {
+                  if (wsRef.current?.readyState === WebSocket.OPEN) {
+                    wsRef.current.send(
+                      JSON.stringify({ type: "join", payload: { nickname: nick || "局域网观众" } })
+                    );
+                  }
+                }}
                 placeholder="昵称"
               />
             </div>
 
+            {chatNotice && <div className="chat-notice">{chatNotice}</div>}
+
             <div className="chat-messages">
               {messages.map((m) => (
                 <div key={m.id} className="chat-line">
+                  {m.isHost && <span className="host-badge">主播</span>}
                   <span className="chat-user">{m.sender}:</span>
                   <span>{m.content}</span>
                 </div>
@@ -464,11 +565,18 @@ export function WatchView({ baseUrl, roomId, onBack }: WatchViewProps) {
             <form className="chat-input-bar" onSubmit={sendChat}>
               <input
                 className="input flex-1"
-                placeholder="发送弹幕..."
+                disabled={!chatAllowed}
+                placeholder={
+                  !chatAllowed
+                    ? "主播已关闭弹幕"
+                    : room?.slowModeSecs
+                    ? `慢速模式 (${room.slowModeSecs}s)...`
+                    : "发送弹幕..."
+                }
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
               />
-              <button className="btn primary sm" type="submit">
+              <button className="btn primary sm" type="submit" disabled={!chatAllowed}>
                 发送
               </button>
             </form>

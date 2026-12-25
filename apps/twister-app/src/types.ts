@@ -7,6 +7,21 @@ export interface PlatformCapabilities {
   lanIps: string[];
 }
 
+export interface RecordingStatus {
+  active: boolean;
+  filePath: string | null;
+  bytesWritten: number;
+  videoFrames: number;
+  audioFrames: number;
+  durationSecs: number;
+}
+
+export interface ViewerEntry {
+  id: string;
+  nickname: string;
+  joinedAtMs: number;
+}
+
 export interface RoomInfo {
   id: string;
   title: string;
@@ -19,6 +34,11 @@ export interface RoomInfo {
   bitrateKbps: number;
   viewerCount: number;
   startedAt: number | null;
+  announcement?: string | null;
+  chatEnabled?: boolean;
+  slowModeSecs?: number;
+  likeCount?: number;
+  recording?: RecordingStatus;
   whipUrl: string;
   whepUrl: string;
   watchUrl: string;
@@ -106,12 +126,25 @@ export interface StartHostRequest {
   capture: CaptureConfig | null;
 }
 
+export interface UpdateRoomSettingsRequest {
+  title?: string;
+  announcement?: string;
+  chatEnabled?: boolean;
+  slowModeSecs?: number;
+}
+
 export interface ChatMessage {
   id: string;
   sender: string;
   content: string;
   color: string;
+  isHost?: boolean;
   timestampMs: number;
+}
+
+export interface ReactionEvent {
+  emoji: string;
+  totalLikes: number;
 }
 
 export interface PlaybackMetrics {
