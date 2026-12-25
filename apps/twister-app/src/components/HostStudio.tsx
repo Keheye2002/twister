@@ -45,14 +45,35 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [previewState, setPreviewState] = useState<string>("idle");
 
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewPlayerRef = useRef<WhepPlayer | null>(null);
 
+  const connectLocalPreview = (st: ServerStatus) => {
+    previewPlayerRef.current?.disconnect();
+    const player = new WhepPlayer();
+    previewPlayerRef.current = player;
+    setPreviewState("connecting");
+    const localWhep = `http://127.0.0.1:${st.port}/api/rooms/${st.room.id}/whep`;
+    player.connect(localWhep, st.hostToken ?? null, {
+      onStream: (stream) => {
+        if (previewVideoRef.current) {
+          previewVideoRef.current.srcObject = stream;
+          previewVideoRef.current.play().catch(() => {});
+        }
+      },
+      onStateChange: (s) => setPreviewState(s),
+      onError: (msg) => setPreviewState(`error: ${msg}`),
+    });
+  };
+
+  const sourceKey = (s: CaptureSourceInfo) => `${s.kind}:${s.id}`;
+
   useEffect(() => {
     listCaptureSources().then((list) => {
       setSources(list);
-      if (list.length > 0) setSelectedSourceId(list[0].id);
+      if (list.length > 0) setSelectedSourceId(sourceKey(list[0]));
     });
     listAudioDevices().then(setAudioDevices);
     getHostStatus().then((st) => {
@@ -63,6 +84,7 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
   useEffect(() => {
     if (!status?.running) {
       setQrSvg("");
+      setPreviewState("idle");
       previewPlayerRef.current?.disconnect();
       previewPlayerRef.current = null;
       return;
@@ -78,31 +100,21 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
       setLogs(capLogs);
     }, 2000);
 
-    // Connect local WHEP preview
-    const player = new WhepPlayer();
-    previewPlayerRef.current = player;
-    const localWhep = `http://127.0.0.1:${status.port}/api/rooms/${status.room.id}/whep`;
-    // Wait briefly for capture stream warm-up
+    // Connect local WHEP preview with host auth token
+    const currentStatus = status;
     const previewTimer = window.setTimeout(() => {
-      player.connect(localWhep, null, {
-        onStream: (stream) => {
-          if (previewVideoRef.current) {
-            previewVideoRef.current.srcObject = stream;
-            previewVideoRef.current.play().catch(() => {});
-          }
-        },
-        onStateChange: () => {},
-      });
-    }, 900);
+      connectLocalPreview(currentStatus);
+    }, 600);
 
     return () => {
       window.clearInterval(timer);
       window.clearTimeout(previewTimer);
-      player.disconnect();
+      previewPlayerRef.current?.disconnect();
+      previewPlayerRef.current = null;
     };
   }, [status?.running, status?.port, status?.room.id]);
 
-  const selectedSource = sources.find((s) => s.id === selectedSourceId);
+  const selectedSource = sources.find((s) => sourceKey(s) === selectedSourceId);
 
   const handleStart = async () => {
     setBusy(true);
@@ -227,7 +239,7 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
               onChange={(e) => setSelectedSourceId(e.target.value)}
             >
               {sources.map((s) => (
-                <option key={s.id} value={s.id}>
+                <option key={sourceKey(s)} value={sourceKey(s)}>
                   {s.name}
                 </option>
               ))}
@@ -235,7 +247,8 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
             {selectedSource && <small className="muted">{selectedSource.detail}</small>}
           </label>
 
-          {audioDevices.length > 0 && selectedSource?.kind === "screen" && (
+          {audioDevices.length > 0 &&
+            (selectedSource?.kind === "screen" || selectedSource?.kind === "camera") && (
             <label className="field">
               <span>音频输入设备（可选）</span>
               <select
@@ -312,9 +325,17 @@ export function HostStudio({ caps, onWatchSelf }: HostStudioProps) {
                     {status.room.isLive ? "推流正常" : "等待画面输入..."}
                   </span>
                   <div className="telemetry-inline">
+                    <span>预览: {previewState}</span>
                     <span>{status.stats.viewerCount} 观众</span>
                     <span>{status.stats.estimatedBitrateKbps} kbps</span>
                     <span>{status.stats.videoPackets} 视频包</span>
+                    <button
+                      className="btn sm"
+                      style={{ padding: "2px 8px", fontSize: 11 }}
+                      onClick={() => connectLocalPreview(status)}
+                    >
+                      刷新预览
+                    </button>
                   </div>
                 </div>
                 <video

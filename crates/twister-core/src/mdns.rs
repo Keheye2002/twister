@@ -120,8 +120,14 @@ impl MdnsBroadcaster {
     }
 
     pub fn shutdown(self) {
-        let _ = self.daemon.unregister(&self.fullname);
-        let _ = self.daemon.shutdown();
+        let daemon = self.daemon;
+        let fullname = self.fullname;
+        let _ = std::thread::Builder::new()
+            .name("twister-mdns-stop".into())
+            .spawn(move || {
+                let _ = daemon.unregister(&fullname);
+                let _ = daemon.shutdown();
+            });
     }
 }
 
@@ -278,7 +284,11 @@ impl Drop for MdnsScanner {
     fn drop(&mut self) {
         self.task.abort();
         if let Some(daemon) = self.daemon.take() {
-            let _ = daemon.shutdown();
+            let _ = std::thread::Builder::new()
+                .name("twister-mdns-scan-stop".into())
+                .spawn(move || {
+                    let _ = daemon.shutdown();
+                });
         }
     }
 }

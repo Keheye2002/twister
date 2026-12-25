@@ -59,6 +59,8 @@ pub struct ServerStatus {
     pub local_rtp_video_port: u16,
     pub local_rtp_audio_port: u16,
     pub stats: StreamStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_token: Option<String>,
 }
 
 /// Live media packet and bitrate statistics from the SFU.
@@ -138,6 +140,7 @@ pub struct VerifyPasswordResponse {
 #[serde(rename_all = "camelCase")]
 pub enum CaptureSourceKind {
     Screen,
+    Camera,
     TestPattern,
     ObsWhip,
 }

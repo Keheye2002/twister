@@ -414,7 +414,7 @@ impl SfuEngine {
         let mut guard = self.whip_publisher.lock().await;
         if guard.as_ref().map(|p| p.session_id.as_str()) == Some(session_id) {
             if let Some(pub_pc) = guard.take() {
-                let _ = pub_pc.pc.close().await;
+                close_pc_bounded(pub_pc.pc);
             }
             self.stats.whip_active.store(false, Ordering::Relaxed);
             return true;
@@ -478,7 +478,7 @@ impl SfuEngine {
                         | RTCPeerConnectionState::Closed
                 ) {
                     if let Some(removed) = viewers.write().await.remove(&sid) {
-                        let _ = removed.close().await;
+                        close_pc_bounded(removed);
                     }
                 }
             })
@@ -514,7 +514,7 @@ impl SfuEngine {
 
     pub async fn close_whep_session(&self, session_id: &str) -> bool {
         if let Some(pc) = self.viewers.write().await.remove(session_id) {
-            let _ = pc.close().await;
+            close_pc_bounded(pc);
             return true;
         }
         false
@@ -541,14 +541,30 @@ impl SfuEngine {
             task.abort();
         }
         if let Some(pub_ref) = self.whip_publisher.lock().await.take() {
-            let _ = pub_ref.pc.close().await;
+            close_pc_bounded(pub_ref.pc);
         }
         let pcs: Vec<Arc<RTCPeerConnection>> =
             self.viewers.write().await.drain().map(|(_, v)| v).collect();
+        let mut handles = Vec::with_capacity(pcs.len());
         for pc in pcs {
-            let _ = pc.close().await;
+            handles.push(tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(400), pc.close()).await;
+            }));
         }
+        let _ = tokio::time::timeout(Duration::from_millis(600), async move {
+            for h in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
     }
+}
+
+/// Close a WebRTC peer connection without ever blocking the caller indefinitely.
+fn close_pc_bounded(pc: Arc<RTCPeerConnection>) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_millis(500), pc.close()).await;
+    });
 }
 
 fn build_webrtc_api() -> Result<API> {

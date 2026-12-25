@@ -57,9 +57,10 @@ export interface ServerStatus {
   localRtpVideoPort: number;
   localRtpAudioPort: number;
   stats: StreamStats;
+  hostToken?: string | null;
 }
 
-export type CaptureSourceKind = "screen" | "testPattern" | "obsWhip";
+export type CaptureSourceKind = "screen" | "camera" | "testPattern" | "obsWhip";
 
 export interface CaptureSourceInfo {
   id: string;

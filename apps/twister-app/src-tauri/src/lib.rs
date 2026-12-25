@@ -174,7 +174,7 @@ async fn start_hosting(
             }
         }
 
-        let status = server.status().await;
+        let status = server.status_for_host().await;
         *state.server.lock().await = Some(server);
         Ok(status)
     }
@@ -199,7 +199,7 @@ async fn get_host_status(state: State<'_, AppState>) -> Result<Option<ServerStat
     {
         let guard = state.server.lock().await;
         if let Some(server) = guard.as_ref() {
-            Ok(Some(server.status().await))
+            Ok(Some(server.status_for_host().await))
         } else {
             Ok(None)
         }

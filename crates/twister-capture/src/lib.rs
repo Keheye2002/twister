@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -8,6 +9,55 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 use twister_protocol::{AudioDeviceInfo, CaptureConfig, CaptureSourceInfo, CaptureSourceKind};
+
+#[cfg(target_os = "macos")]
+const MACOS_SCK_HELPER_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/twister-sck-helper"));
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SckDisplayEntry {
+    index: usize,
+    width: u32,
+    height: u32,
+    name: String,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SckListOutput {
+    has_permission: bool,
+    displays: Vec<SckDisplayEntry>,
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_sck_helper_path() -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = std::env::temp_dir().join(format!(
+        "twister-sck-helper-{}-{}",
+        env!("CARGO_PKG_VERSION"),
+        MACOS_SCK_HELPER_BYTES.len()
+    ));
+
+    let needs_write = match std::fs::metadata(&path) {
+        Ok(meta) => meta.len() != MACOS_SCK_HELPER_BYTES.len() as u64,
+        Err(_) => true,
+    };
+
+    if needs_write {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, MACOS_SCK_HELPER_BYTES)
+            .context("failed to write macOS ScreenCaptureKit helper binary")?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .context("failed to chmod macOS ScreenCaptureKit helper binary")?;
+        std::fs::rename(&tmp, &path)
+            .context("failed to move macOS ScreenCaptureKit helper binary into place")?;
+    }
+
+    Ok(path)
+}
 
 /// Check whether `ffmpeg` is available on PATH.
 pub fn check_ffmpeg_available() -> bool {
@@ -21,12 +71,14 @@ pub fn check_ffmpeg_available() -> bool {
 }
 
 /// Enumerate available video capture sources on the current desktop OS.
+/// Screens are placed first because desktop screen broadcasting is the primary workflow.
 pub fn list_capture_sources() -> Vec<CaptureSourceInfo> {
     let mut sources = Vec::new();
 
     #[cfg(target_os = "macos")]
     {
-        sources.extend(list_macos_screens());
+        sources.extend(list_macos_sck_displays());
+        sources.extend(list_macos_cameras());
     }
 
     #[cfg(target_os = "windows")]
@@ -81,8 +133,43 @@ pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
 }
 
 #[cfg(target_os = "macos")]
-fn list_macos_screens() -> Vec<CaptureSourceInfo> {
-    let mut screens = Vec::new();
+fn list_macos_sck_displays() -> Vec<CaptureSourceInfo> {
+    let mut result = Vec::new();
+    if let Ok(helper) = ensure_sck_helper_path() {
+        if let Ok(out) = std::process::Command::new(helper).arg("--list").output() {
+            if let Ok(parsed) = serde_json::from_slice::<SckListOutput>(&out.stdout) {
+                let perm_hint = if parsed.has_permission {
+                    "macOS 原生 ScreenCaptureKit 屏幕采集（已授权）"
+                } else {
+                    "macOS 原生 ScreenCaptureKit 屏幕采集（开播前请在 系统设置→隐私与安全性→录屏与系统录音 中授权）"
+                };
+                for d in parsed.displays {
+                    result.push(CaptureSourceInfo {
+                        id: d.index.to_string(),
+                        name: d.name,
+                        kind: CaptureSourceKind::Screen,
+                        detail: format!("{} · {}×{}", perm_hint, d.width, d.height),
+                    });
+                }
+            }
+        }
+    }
+
+    if result.is_empty() {
+        result.push(CaptureSourceInfo {
+            id: "0".to_string(),
+            name: "主屏幕 (ScreenCaptureKit)".to_string(),
+            kind: CaptureSourceKind::Screen,
+            detail: "macOS 原生 ScreenCaptureKit 屏幕采集".to_string(),
+        });
+    }
+
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn list_macos_cameras() -> Vec<CaptureSourceInfo> {
+    let mut cams = Vec::new();
     let output = std::process::Command::new("ffmpeg")
         .args(["-f", "avfoundation", "-list_devices", "true", "-i", ""])
         .output();
@@ -101,36 +188,19 @@ fn list_macos_screens() -> Vec<CaptureSourceInfo> {
             }
             if in_video {
                 if let Some((idx, name)) = parse_avfoundation_device_line(line) {
-                    let is_screen = name.to_ascii_lowercase().contains("capture screen");
-                    screens.push(CaptureSourceInfo {
-                        id: idx.clone(),
-                        name: if is_screen {
-                            format!("屏幕 {} ({})", idx, name)
-                        } else {
-                            format!("摄像头 {} ({})", idx, name)
-                        },
-                        kind: CaptureSourceKind::Screen,
-                        detail: if is_screen {
-                            "macOS AVFoundation 屏幕采集".to_string()
-                        } else {
-                            "macOS AVFoundation 摄像头采集".to_string()
-                        },
-                    });
+                    if !name.to_ascii_lowercase().contains("capture screen") {
+                        cams.push(CaptureSourceInfo {
+                            id: idx.clone(),
+                            name: format!("摄像头 {} ({})", idx, name),
+                            kind: CaptureSourceKind::Camera,
+                            detail: "macOS AVFoundation 摄像头采集 (30fps)".to_string(),
+                        });
+                    }
                 }
             }
         }
     }
-
-    if screens.is_empty() {
-        screens.push(CaptureSourceInfo {
-            id: "1".to_string(),
-            name: "主屏幕 (Capture screen 0)".to_string(),
-            kind: CaptureSourceKind::Screen,
-            detail: "macOS AVFoundation 屏幕采集（需授予屏幕录制权限）".to_string(),
-        });
-    }
-
-    screens
+    cams
 }
 
 #[cfg(target_os = "macos")]
@@ -160,7 +230,6 @@ fn list_macos_audio_devices() -> Vec<AudioDeviceInfo> {
 
 #[cfg(target_os = "macos")]
 fn parse_avfoundation_device_line(line: &str) -> Option<(String, String)> {
-    // Format: [AVFoundation indev @ 0x...] [2] Capture screen 0
     let after_indev = line.split("] ").skip(1).collect::<Vec<_>>().join("] ");
     let trimmed = after_indev.trim();
     if !trimmed.starts_with('[') {
@@ -217,9 +286,10 @@ pub fn detect_best_h264_encoder(prefer_hardware: bool) -> &'static str {
     "libx264"
 }
 
-/// Manages an active FFmpeg capture + hardware-encode -> local loopback RTP pipeline.
+/// Manages an active capture + hardware-encode -> local loopback RTP pipeline.
 pub struct CapturePipeline {
-    child: Mutex<Option<Child>>,
+    ffmpeg_child: Mutex<Option<Child>>,
+    helper_child: Mutex<Option<Child>>,
     encoder: String,
     recent_logs: Arc<Mutex<VecDeque<String>>>,
 }
@@ -243,8 +313,21 @@ impl CapturePipeline {
         }
 
         let encoder = detect_best_h264_encoder(config.prefer_hardware);
-        let args = build_ffmpeg_args(config, encoder, video_rtp_port, audio_rtp_port);
+        let recent_logs = Arc::new(Mutex::new(VecDeque::with_capacity(60)));
 
+        #[cfg(target_os = "macos")]
+        if config.source_kind == CaptureSourceKind::Screen {
+            return Self::start_macos_sck(
+                config,
+                encoder,
+                video_rtp_port,
+                audio_rtp_port,
+                recent_logs,
+            )
+            .await;
+        }
+
+        let args = build_ffmpeg_args(config, encoder, video_rtp_port, audio_rtp_port);
         info!(encoder, ?args, "starting Twister capture pipeline");
 
         let mut cmd = Command::new("ffmpeg");
@@ -258,24 +341,149 @@ impl CapturePipeline {
             .spawn()
             .context("failed to spawn ffmpeg capture process")?;
 
-        let recent_logs = Arc::new(Mutex::new(VecDeque::with_capacity(40)));
         if let Some(stderr) = child.stderr.take() {
-            let logs_bg = Arc::clone(&recent_logs);
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    debug!(target: "ffmpeg", "{}", line);
-                    let mut guard = logs_bg.lock().await;
-                    if guard.len() >= 40 {
-                        guard.pop_front();
-                    }
-                    guard.push_back(line);
-                }
-            });
+            spawn_log_collector("ffmpeg", stderr, Arc::clone(&recent_logs));
         }
 
         Ok(Arc::new(Self {
-            child: Mutex::new(Some(child)),
+            ffmpeg_child: Mutex::new(Some(child)),
+            helper_child: Mutex::new(None),
+            encoder: encoder.to_string(),
+            recent_logs,
+        }))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn start_macos_sck(
+        config: &CaptureConfig,
+        encoder: &str,
+        video_rtp_port: u16,
+        audio_rtp_port: u16,
+        recent_logs: Arc<Mutex<VecDeque<String>>>,
+    ) -> Result<Arc<Self>> {
+        let helper_path = ensure_sck_helper_path()?;
+        let fps = config.fps.clamp(15, 120);
+        let width = config.width.clamp(320, 3840);
+        let height = config.height.clamp(240, 2160);
+
+        let mut sck_cmd = Command::new(&helper_path);
+        sck_cmd
+            .args([
+                "--display",
+                if config.source_id.is_empty() {
+                    "0"
+                } else {
+                    &config.source_id
+                },
+                "--width",
+                &width.to_string(),
+                "--height",
+                &height.to_string(),
+                "--fps",
+                &fps.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut sck_child = sck_cmd
+            .spawn()
+            .context("failed to launch macOS ScreenCaptureKit helper")?;
+
+        let sck_stderr = sck_child
+            .stderr
+            .take()
+            .context("missing stderr from ScreenCaptureKit helper")?;
+        let mut reader = BufReader::new(sck_stderr).lines();
+
+        // Wait up to 4s for `TWISTER_SCK_GEOMETRY WxH` or permission error
+        let mut resolved_geom: Option<String> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), reader.next_line()).await {
+                Ok(Ok(Some(line))) => {
+                    if let Some(geom) = line.strip_prefix("TWISTER_SCK_GEOMETRY ") {
+                        resolved_geom = Some(geom.trim().to_string());
+                        break;
+                    }
+                    push_log(&recent_logs, format!("[sck] {}", line)).await;
+                    if line.starts_with("ERROR:") {
+                        let _ = sck_child.kill().await;
+                        return Err(anyhow!(line.trim_start_matches("ERROR:").trim().to_string()));
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    if let Ok(Some(_)) = sck_child.try_wait() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let geom = match resolved_geom {
+            Some(g) => g,
+            None => {
+                let _ = sck_child.kill().await;
+                let logs = recent_logs.lock().await;
+                let detail = logs
+                    .back()
+                    .cloned()
+                    .unwrap_or_else(|| "未能在 4 秒内初始化 macOS ScreenCaptureKit（请检查系统录屏权限）".to_string());
+                return Err(anyhow!(detail));
+            }
+        };
+
+        // Keep draining remaining sck stderr in background
+        let logs_sck = Arc::clone(&recent_logs);
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = reader.next_line().await {
+                debug!(target: "sck", "{}", line);
+                push_log(&logs_sck, format!("[sck] {}", line)).await;
+            }
+        });
+
+        let sck_stdout = sck_child
+            .stdout
+            .take()
+            .context("missing stdout from ScreenCaptureKit helper")?;
+        let std_stdout: std::process::Stdio = sck_stdout
+            .into_owned_fd()
+            .map(std::process::Stdio::from)
+            .context("failed to convert ScreenCaptureKit stdout pipe")?;
+
+        let args = build_raw_pipe_ffmpeg_args(
+            &geom,
+            fps,
+            config.bitrate_kbps,
+            config.audio_device.as_deref(),
+            encoder,
+            video_rtp_port,
+            audio_rtp_port,
+        );
+        info!(encoder, geom = %geom, ?args, "starting macOS ScreenCaptureKit -> FFmpeg RTP pipeline");
+
+        let mut ff_cmd = Command::new("ffmpeg");
+        ff_cmd
+            .args(&args)
+            .stdin(std_stdout)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut ff_child = ff_cmd
+            .spawn()
+            .context("failed to spawn ffmpeg encoder for ScreenCaptureKit")?;
+
+        if let Some(stderr) = ff_child.stderr.take() {
+            spawn_log_collector("ffmpeg", stderr, Arc::clone(&recent_logs));
+        }
+
+        Ok(Arc::new(Self {
+            ffmpeg_child: Mutex::new(Some(ff_child)),
+            helper_child: Mutex::new(Some(sck_child)),
             encoder: encoder.to_string(),
             recent_logs,
         }))
@@ -286,7 +494,7 @@ impl CapturePipeline {
     }
 
     pub async fn is_running(&self) -> bool {
-        let mut guard = self.child.lock().await;
+        let mut guard = self.ffmpeg_child.lock().await;
         if let Some(child) = guard.as_mut() {
             matches!(child.try_wait(), Ok(None))
         } else {
@@ -299,12 +507,183 @@ impl CapturePipeline {
     }
 
     pub async fn stop(&self) {
-        if let Some(mut child) = self.child.lock().await.take() {
+        if let Some(mut helper) = self.helper_child.lock().await.take() {
+            let _ = helper.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(600), helper.wait()).await;
+        }
+        if let Some(mut child) = self.ffmpeg_child.lock().await.take() {
             if let Err(err) = child.kill().await {
                 warn!(error = %err, "failed to kill ffmpeg process");
             }
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_millis(800), child.wait()).await;
             info!("Twister capture pipeline stopped");
+        }
+    }
+}
+
+async fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    let mut guard = logs.lock().await;
+    if guard.len() >= 60 {
+        guard.pop_front();
+    }
+    guard.push_back(line);
+}
+
+fn spawn_log_collector(
+    tag: &'static str,
+    stderr: tokio::process::ChildStderr,
+    logs: Arc<Mutex<VecDeque<String>>>,
+) {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            debug!(target: "capture", "[{}] {}", tag, line);
+            push_log(&logs, format!("[{}] {}", tag, line)).await;
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn build_raw_pipe_ffmpeg_args(
+    geom: &str,
+    fps: u32,
+    bitrate_kbps: u32,
+    audio_device: Option<&str>,
+    encoder: &str,
+    video_rtp_port: u16,
+    audio_rtp_port: u16,
+) -> Vec<String> {
+    let fps_str = fps.to_string();
+    let bitrate_str = format!("{}k", bitrate_kbps.clamp(500, 30_000));
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "warning".into(),
+        "-fflags".into(),
+        "nobuffer".into(),
+        "-flags".into(),
+        "low_delay".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pixel_format".into(),
+        "nv12".into(),
+        "-video_size".into(),
+        geom.into(),
+        "-framerate".into(),
+        fps_str.clone(),
+        "-i".into(),
+        "pipe:0".into(),
+    ];
+
+    let has_audio = audio_device.map(|a| !a.is_empty()).unwrap_or(false);
+    if let Some(audio_id) = audio_device.filter(|a| !a.is_empty()) {
+        args.extend([
+            "-f".into(),
+            "avfoundation".into(),
+            "-i".into(),
+            format!(":{}", audio_id),
+        ]);
+    }
+
+    args.extend([
+        "-map".into(),
+        "0:v:0".into(),
+        "-an".into(),
+        "-c:v".into(),
+        encoder.into(),
+        "-b:v".into(),
+        bitrate_str.clone(),
+        "-maxrate".into(),
+        bitrate_str.clone(),
+        "-bufsize".into(),
+        bitrate_str,
+        "-g".into(),
+        fps_str.clone(),
+        "-keyint_min".into(),
+        fps_str,
+        "-bf".into(),
+        "0".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+    ]);
+
+    append_encoder_flags(&mut args, encoder);
+
+    args.extend([
+        "-payload_type".into(),
+        "96".into(),
+        "-ssrc".into(),
+        "11111111".into(),
+        "-f".into(),
+        "rtp".into(),
+        format!("rtp://127.0.0.1:{}?pkt_size=1200", video_rtp_port),
+    ]);
+
+    if has_audio {
+        args.extend([
+            "-map".into(),
+            "1:a:0".into(),
+            "-vn".into(),
+            "-c:a".into(),
+            "libopus".into(),
+            "-b:a".into(),
+            "128k".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+            "-application".into(),
+            "lowdelay".into(),
+            "-payload_type".into(),
+            "111".into(),
+            "-ssrc".into(),
+            "22222222".into(),
+            "-f".into(),
+            "rtp".into(),
+            format!("rtp://127.0.0.1:{}", audio_rtp_port),
+        ]);
+    }
+
+    args
+}
+
+fn append_encoder_flags(args: &mut Vec<String>, encoder: &str) {
+    match encoder {
+        "h264_videotoolbox" => {
+            args.extend([
+                "-profile:v".into(),
+                "baseline".into(),
+                "-realtime".into(),
+                "1".into(),
+                "-allow_sw".into(),
+                "1".into(),
+                "-prio_speed".into(),
+                "1".into(),
+            ]);
+        }
+        "h264_nvenc" => {
+            args.extend([
+                "-preset".into(),
+                "p1".into(),
+                "-tune".into(),
+                "ull".into(),
+                "-profile:v".into(),
+                "baseline".into(),
+                "-zerolatency".into(),
+                "1".into(),
+            ]);
+        }
+        _ => {
+            args.extend([
+                "-preset".into(),
+                "ultrafast".into(),
+                "-tune".into(),
+                "zerolatency".into(),
+                "-profile:v".into(),
+                "baseline".into(),
+                "-x264-params".into(),
+                "repeat-headers=1:scenecut=0".into(),
+            ]);
         }
     }
 }
@@ -321,7 +700,12 @@ fn build_ffmpeg_args(
         "warning".into(),
     ];
 
-    let fps_str = config.fps.clamp(15, 120).to_string();
+    let effective_fps = if config.source_kind == CaptureSourceKind::Camera {
+        config.fps.clamp(15, 30)
+    } else {
+        config.fps.clamp(15, 120)
+    };
+    let fps_str = effective_fps.to_string();
     let bitrate_str = format!("{}k", config.bitrate_kbps.clamp(500, 30_000));
     let bufsize_str = format!("{}k", config.bitrate_kbps.clamp(500, 30_000));
     let scale_filter = format!(
@@ -344,7 +728,7 @@ fn build_ffmpeg_args(
                     "testsrc2=size={}x{}:rate={}",
                     config.width.clamp(320, 3840),
                     config.height.clamp(240, 2160),
-                    config.fps.clamp(15, 120)
+                    effective_fps
                 ),
                 "-re".into(),
                 "-f".into(),
@@ -353,7 +737,7 @@ fn build_ffmpeg_args(
                 "sine=frequency=440:sample_rate=48000".into(),
             ]);
         }
-        CaptureSourceKind::Screen => {
+        CaptureSourceKind::Camera | CaptureSourceKind::Screen => {
             #[cfg(target_os = "macos")]
             {
                 let input_spec = match &config.audio_device {
@@ -368,8 +752,8 @@ fn build_ffmpeg_args(
                 args.extend([
                     "-f".into(),
                     "avfoundation".into(),
-                    "-capture_cursor".into(),
-                    "1".into(),
+                    "-pixel_format".into(),
+                    "nv12".into(),
                     "-framerate".into(),
                     fps_str.clone(),
                     "-i".into(),
@@ -418,7 +802,6 @@ fn build_ffmpeg_args(
         }
     }
 
-    // Video output stream -> RTP over loopback UDP
     args.extend([
         "-map".into(),
         "0:v:0".into(),
@@ -443,44 +826,7 @@ fn build_ffmpeg_args(
         "yuv420p".into(),
     ]);
 
-    match encoder {
-        "h264_videotoolbox" => {
-            args.extend([
-                "-profile:v".into(),
-                "baseline".into(),
-                "-realtime".into(),
-                "1".into(),
-                "-allow_sw".into(),
-                "1".into(),
-                "-prio_speed".into(),
-                "1".into(),
-            ]);
-        }
-        "h264_nvenc" => {
-            args.extend([
-                "-preset".into(),
-                "p1".into(),
-                "-tune".into(),
-                "ull".into(),
-                "-profile:v".into(),
-                "baseline".into(),
-                "-zerolatency".into(),
-                "1".into(),
-            ]);
-        }
-        _ => {
-            args.extend([
-                "-preset".into(),
-                "ultrafast".into(),
-                "-tune".into(),
-                "zerolatency".into(),
-                "-profile:v".into(),
-                "baseline".into(),
-                "-x264-params".into(),
-                "repeat-headers=1:scenecut=0".into(),
-            ]);
-        }
-    }
+    append_encoder_flags(&mut args, encoder);
 
     args.extend([
         "-payload_type".into(),
@@ -492,7 +838,6 @@ fn build_ffmpeg_args(
         format!("rtp://127.0.0.1:{}?pkt_size=1200", video_rtp_port),
     ]);
 
-    // Optional Audio output stream -> Opus RTP over loopback UDP
     if has_audio {
         let audio_map = match config.source_kind {
             CaptureSourceKind::TestPattern => "1:a:0",

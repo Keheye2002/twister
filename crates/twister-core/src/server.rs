@@ -243,7 +243,14 @@ impl TwisterServer {
             local_rtp_video_port: self.local_rtp_video_port(),
             local_rtp_audio_port: self.local_rtp_audio_port(),
             stats: self.room.sfu.snapshot_stats().await,
+            host_token: None,
         }
+    }
+
+    pub async fn status_for_host(&self) -> ServerStatus {
+        let mut st = self.status().await;
+        st.host_token = Some(self.room.auth_token.clone());
+        st
     }
 
     pub async fn shutdown(&self) {
@@ -295,6 +302,7 @@ async fn api_info(State(state): State<AppState>) -> Json<ServerStatus> {
         local_rtp_video_port: state.room.sfu.local_rtp_video_port(),
         local_rtp_audio_port: state.room.sfu.local_rtp_audio_port(),
         stats: state.room.sfu.snapshot_stats().await,
+        host_token: None,
     })
 }
 
