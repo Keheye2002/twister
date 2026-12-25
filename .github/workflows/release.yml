@@ -208,6 +208,6 @@ jobs:
           # Find existing release (including draft) for this tag
           REL_ID=$(gh api "repos/${{ github.repository }}/releases" --jq ".[] | select(.tag_name == \"${TAG_NAME}\") | .id" | head -n 1)
           if [ -z "$REL_ID" ]; then
-            gh release create "$TAG_NAME" --title "Twister $TAG_NAME" --draft --notes "Twister 跨端局域网超低延迟直播软件（Rust + Tauri v2）全平台安装包。"
+            gh release create "$TAG_NAME" -R "${{ github.repository }}" --title "Twister $TAG_NAME" --draft --notes "Twister 跨端局域网超低延迟直播软件（Rust + Tauri v2）全平台安装包。"
           fi
-          gh release upload "$TAG_NAME" release-extras/* --clobber
+          gh release upload "$TAG_NAME" release-extras/* -R "${{ github.repository }}" --clobber
