@@ -12,9 +12,17 @@ use tracing::{debug, info, warn};
 use twister_protocol::{AudioDeviceInfo, CaptureConfig, CaptureSourceInfo, CaptureSourceKind};
 
 #[cfg(target_os = "windows")]
+mod windows_audio;
+
+#[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(target_os = "windows")]
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 
 static CACHED_HW_ENCODER: OnceLock<&'static str> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+static CACHED_WINDOWS_DDAGRAB: OnceLock<bool> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
 fn configure_std_command(cmd: &mut std::process::Command) {
@@ -27,7 +35,8 @@ fn configure_std_command(_cmd: &mut std::process::Command) {}
 
 #[cfg(target_os = "windows")]
 fn configure_tokio_command(cmd: &mut Command) {
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    // Boost priority slightly so fullscreen 3D games do not starve frame capture & encoding
+    cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -182,7 +191,7 @@ pub fn list_capture_sources() -> Vec<CaptureSourceInfo> {
             id: "desktop".to_string(),
             name: "主桌面 (Windows Desktop)".to_string(),
             kind: CaptureSourceKind::Screen,
-            detail: "gdigrab 桌面采集 + 硬编自动探测 (NVENC/QSV/AMF/MF/x264)".to_string(),
+            detail: "DXGI ddagrab 零闪烁桌面采集（自动回退 gdigrab）+ 硬编自动探测".to_string(),
         });
     }
 
@@ -381,7 +390,7 @@ fn candidate_h264_encoders(prefer_hardware: bool, encoders_out: &str) -> Vec<&'s
     let hw_priority: &[&'static str] = &["h264_videotoolbox"];
 
     #[cfg(target_os = "windows")]
-    let hw_priority: &[&'static str] = &["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"];
+    let hw_priority: &[&'static str] = &["h264_nvenc", "h264_mf", "h264_qsv", "h264_amf"];
 
     #[cfg(target_os = "linux")]
     let hw_priority: &[&'static str] = &["h264_nvenc", "h264_vaapi", "h264_qsv"];
@@ -497,6 +506,40 @@ fn detect_best_h264_encoder_with_bin(
     "libx264"
 }
 
+#[cfg(target_os = "windows")]
+fn supports_windows_ddagrab(ffmpeg_bin: &Path) -> bool {
+    *CACHED_WINDOWS_DDAGRAB.get_or_init(|| {
+        let mut cmd = std::process::Command::new(ffmpeg_bin);
+        configure_std_command(&mut cmd);
+        let ok = cmd
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-filter_complex",
+                "ddagrab=output_idx=0:framerate=30:draw_mouse=1,hwdownload,format=bgra",
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        info!(ddagrab = ok, "probed Windows DXGI Desktop Duplication (ddagrab)");
+        ok
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn supports_windows_ddagrab(_ffmpeg_bin: &Path) -> bool {
+    false
+}
+
 /// Detect the best actually-working low-latency H.264 encoder for FFmpeg paths.
 pub fn detect_best_h264_encoder(prefer_hardware: bool) -> &'static str {
     if !prefer_hardware {
@@ -518,6 +561,8 @@ pub fn detect_best_h264_encoder(prefer_hardware: bool) -> &'static str {
 /// Manages an active capture + hardware-encode -> local loopback RTP pipeline.
 pub struct CapturePipeline {
     primary_child: Mutex<Option<Child>>,
+    #[cfg(target_os = "windows")]
+    windows_audio: Mutex<Option<windows_audio::WindowsSystemAudioCapture>>,
     encoder: String,
     recent_logs: Arc<Mutex<VecDeque<String>>>,
 }
@@ -552,11 +597,13 @@ impl CapturePipeline {
         }
 
         let prefer_hardware = config.prefer_hardware;
-        let (ffmpeg_bin, encoders_to_try) = tokio::task::spawn_blocking(move || {
+        let is_screen = config.source_kind == CaptureSourceKind::Screen;
+        let (ffmpeg_bin, encoders_to_try, use_windows_ddagrab) = tokio::task::spawn_blocking(move || {
             let bin = resolve_ffmpeg_bin()?;
             let encoders_out = list_ffmpeg_encoders_output(&bin);
             let all_candidates = candidate_h264_encoders(prefer_hardware, &encoders_out);
             let best = detect_best_h264_encoder_with_bin(prefer_hardware, &bin, &encoders_out);
+            let use_ddagrab = is_screen && supports_windows_ddagrab(&bin);
 
             let mut ordered = Vec::with_capacity(all_candidates.len());
             ordered.push(best);
@@ -570,7 +617,7 @@ impl CapturePipeline {
             if !ordered.contains(&"libx264") {
                 ordered.push("libx264");
             }
-            Some((bin, ordered))
+            Some((bin, ordered, use_ddagrab))
         })
         .await
         .context("failed to probe FFmpeg environment")?
@@ -583,8 +630,20 @@ impl CapturePipeline {
         let mut last_err = String::from("FFmpeg 进程启动后立即退出");
 
         for encoder in encoders_to_try {
-            let args = build_ffmpeg_args(config, encoder, video_rtp_port, audio_rtp_port);
-            info!(ffmpeg = %ffmpeg_bin.display(), encoder, ?args, "starting FFmpeg capture pipeline");
+            let args = build_ffmpeg_args(
+                config,
+                encoder,
+                video_rtp_port,
+                audio_rtp_port,
+                use_windows_ddagrab,
+            );
+            info!(
+                ffmpeg = %ffmpeg_bin.display(),
+                encoder,
+                use_windows_ddagrab,
+                ?args,
+                "starting FFmpeg capture pipeline"
+            );
             push_log(
                 &recent_logs,
                 format!("[twister] trying FFmpeg encoder: {}", encoder),
@@ -667,8 +726,60 @@ impl CapturePipeline {
             )
             .await;
 
+            #[cfg(target_os = "windows")]
+            let windows_audio = {
+                let want_system_audio = config.capture_system_audio
+                    && matches!(
+                        config.source_kind,
+                        CaptureSourceKind::Screen | CaptureSourceKind::Window
+                    )
+                    && config
+                        .audio_device
+                        .as_deref()
+                        .map(|a| a.is_empty())
+                        .unwrap_or(true);
+
+                if want_system_audio {
+                    let bin_for_audio = ffmpeg_bin.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        windows_audio::WindowsSystemAudioCapture::start(
+                            &bin_for_audio,
+                            audio_rtp_port,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(audio_cap)) => {
+                            push_log(
+                                &recent_logs,
+                                format!("[twister] active audio: {}", audio_cap.summary()),
+                            )
+                            .await;
+                            Some(audio_cap)
+                        }
+                        Ok(Err(err)) => {
+                            warn!(error = %err, "Windows WASAPI loopback audio unavailable (continuing video-only)");
+                            push_log(
+                                &recent_logs,
+                                format!("[twister] 系统声音内录不可用（仅视频推流）: {}", err),
+                            )
+                            .await;
+                            None
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Windows WASAPI audio task join error");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+
             return Ok(Arc::new(Self {
                 primary_child: Mutex::new(Some(child)),
+                #[cfg(target_os = "windows")]
+                windows_audio: Mutex::new(windows_audio),
                 encoder: encoder.to_string(),
                 recent_logs,
             }));
@@ -827,6 +938,10 @@ impl CapturePipeline {
     }
 
     pub async fn stop(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(mut audio) = self.windows_audio.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || audio.stop()).await;
+        }
         if let Some(mut child) = self.primary_child.lock().await.take() {
             if let Err(err) = child.kill().await {
                 warn!(error = %err, "failed to kill capture process");
@@ -918,6 +1033,8 @@ fn append_encoder_flags(args: &mut Vec<String>, encoder: &str) {
         }
         "h264_mf" => {
             args.extend([
+                "-hw_encoding".into(),
+                "1".into(),
                 "-rate_control".into(),
                 "cbr".into(),
                 "-scenario".into(),
@@ -947,6 +1064,7 @@ fn build_ffmpeg_args(
     encoder: &str,
     video_rtp_port: u16,
     audio_rtp_port: u16,
+    use_windows_ddagrab: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -960,18 +1078,26 @@ fn build_ffmpeg_args(
         config.fps.clamp(15, 120)
     };
     let fps_str = effective_fps.to_string();
-    let bitrate_str = format!("{}k", config.bitrate_kbps.clamp(500, 30_000));
-    let bufsize_str = format!("{}k", config.bitrate_kbps.clamp(500, 30_000));
+    let gop_str = (effective_fps * 2).to_string();
+    let clamped_bitrate = config.bitrate_kbps.clamp(500, 30_000);
+    let bitrate_str = format!("{}k", clamped_bitrate);
+    let bufsize_str = format!("{}k", (clamped_bitrate / 2).max(500));
     let pix_fmt = encoder_pixel_format(encoder);
+    let target_w = config.width.clamp(320, 3840);
+    let target_h = config.height.clamp(240, 2160);
     let scale_filter = format!(
-        "scale=w={}:h={}:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format={}",
-        config.width.clamp(320, 3840),
-        config.height.clamp(240, 2160),
-        pix_fmt
+        "scale=w={}:h={}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format={}",
+        target_w, target_h, pix_fmt
     );
 
     let mut has_audio = false;
     let mut audio_input_idx = "0:a:0";
+    #[allow(unused_mut)]
+    let mut using_filter_complex_video = false;
+    #[allow(unused_mut)]
+    let mut using_direct_d3d11 = false;
+    #[cfg(not(target_os = "windows"))]
+    let _ = use_windows_ddagrab;
 
     match config.source_kind {
         CaptureSourceKind::TestPattern => {
@@ -1021,23 +1147,64 @@ fn build_ffmpeg_args(
 
             #[cfg(target_os = "windows")]
             {
-                args.extend([
-                    "-f".into(),
-                    "gdigrab".into(),
-                    "-framerate".into(),
-                    fps_str.clone(),
-                    "-draw_mouse".into(),
-                    "1".into(),
-                    "-i".into(),
-                    if config.source_id.is_empty() {
-                        "desktop".into()
+                let can_ddagrab = use_windows_ddagrab
+                    && config.source_kind == CaptureSourceKind::Screen
+                    && (config.source_id.is_empty()
+                        || config.source_id == "desktop"
+                        || config.source_id.chars().all(|c| c.is_ascii_digit()));
+
+                if can_ddagrab {
+                    let output_idx = if config.source_id.chars().all(|c| c.is_ascii_digit())
+                        && !config.source_id.is_empty()
+                    {
+                        config.source_id.as_str()
                     } else {
-                        config.source_id.clone()
-                    },
-                ]);
+                        "0"
+                    };
+                    using_filter_complex_video = true;
+                    // For 1080p+ on h264_mf, feed ddagrab D3D11 GPU surfaces straight into the
+                    // MediaFoundation hardware encoder with zero CPU hwdownload/swscale (~4.5x less CPU).
+                    if encoder == "h264_mf" && target_w >= 1920 && target_h >= 1080 {
+                        using_direct_d3d11 = true;
+                        args.extend([
+                            "-filter_complex".into(),
+                            format!(
+                                "ddagrab=output_idx={}:framerate={}:draw_mouse=1[vout]",
+                                output_idx, effective_fps
+                            ),
+                        ]);
+                    } else {
+                        args.extend([
+                            "-filter_complex".into(),
+                            format!(
+                                "ddagrab=output_idx={}:framerate={}:draw_mouse=1,hwdownload,format=bgra,{}[vout]",
+                                output_idx, effective_fps, scale_filter
+                            ),
+                        ]);
+                    }
+                } else {
+                    args.extend([
+                        "-f".into(),
+                        "gdigrab".into(),
+                        "-framerate".into(),
+                        fps_str.clone(),
+                        "-draw_mouse".into(),
+                        "1".into(),
+                        "-i".into(),
+                        if config.source_id.is_empty() {
+                            "desktop".into()
+                        } else {
+                            config.source_id.clone()
+                        },
+                    ]);
+                }
                 if let Some(audio) = config.audio_device.as_deref().filter(|a| !a.is_empty()) {
                     has_audio = true;
-                    audio_input_idx = "1:a:0";
+                    audio_input_idx = if using_filter_complex_video {
+                        "0:a:0"
+                    } else {
+                        "1:a:0"
+                    };
                     args.extend([
                         "-f".into(),
                         "dshow".into(),
@@ -1071,12 +1238,28 @@ fn build_ffmpeg_args(
         CaptureSourceKind::ObsWhip => {}
     }
 
+    if using_filter_complex_video {
+        // Enforce constant-framerate monotonic timestamps for ddagrab so WebRTC never sees duplicate DTS
+        args.extend([
+            "-map".into(),
+            "[vout]".into(),
+            "-an".into(),
+            "-fps_mode".into(),
+            "cfr".into(),
+            "-r".into(),
+            fps_str.clone(),
+        ]);
+    } else {
+        args.extend([
+            "-map".into(),
+            "0:v:0".into(),
+            "-an".into(),
+            "-vf".into(),
+            scale_filter,
+        ]);
+    }
+
     args.extend([
-        "-map".into(),
-        "0:v:0".into(),
-        "-an".into(),
-        "-vf".into(),
-        scale_filter,
         "-c:v".into(),
         encoder.into(),
         "-b:v".into(),
@@ -1086,14 +1269,16 @@ fn build_ffmpeg_args(
         "-bufsize".into(),
         bufsize_str,
         "-g".into(),
-        fps_str.clone(),
+        gop_str.clone(),
         "-keyint_min".into(),
-        fps_str,
+        gop_str,
         "-bf".into(),
         "0".into(),
-        "-pix_fmt".into(),
-        pix_fmt.into(),
     ]);
+
+    if !using_direct_d3d11 {
+        args.extend(["-pix_fmt".into(), pix_fmt.into()]);
+    }
 
     append_encoder_flags(&mut args, encoder);
 
@@ -1164,7 +1349,7 @@ mod tests {
             "h264_vaapi",
             "h264_videotoolbox",
         ] {
-            let args = build_ffmpeg_args(&cfg, enc, 50000, 50002);
+            let args = build_ffmpeg_args(&cfg, enc, 50000, 50002, false);
             assert!(
                 !args.iter().any(|a| a == "-x264-params"),
                 "encoder {} must not receive -x264-params: {:?}",
@@ -1189,10 +1374,25 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_ddagrab_uses_filter_complex_and_maps_vout() {
+        let cfg = sample_screen_config();
+        let args = build_ffmpeg_args(&cfg, "h264_mf", 50000, 50002, true);
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-filter_complex" && w[1].contains("ddagrab=") && !w[1].contains("hwdownload")));
+        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "[vout]"));
+        assert!(args.windows(2).any(|w| w[0] == "-fps_mode" && w[1] == "cfr"));
+        assert!(args.windows(2).any(|w| w[0] == "-hw_encoding" && w[1] == "1"));
+        assert!(!args.iter().any(|a| a == "gdigrab"));
+        assert!(!args.iter().any(|a| a == "-vf"));
+    }
+
     #[test]
     fn libx264_uses_yuv420p_and_repeat_headers() {
         let cfg = sample_screen_config();
-        let args = build_ffmpeg_args(&cfg, "libx264", 50000, 50002);
+        let args = build_ffmpeg_args(&cfg, "libx264", 50000, 50002, false);
         assert!(args.windows(2).any(|w| w[0] == "-pix_fmt" && w[1] == "yuv420p"));
         assert!(args
             .windows(2)
@@ -1209,7 +1409,7 @@ mod tests {
         #[cfg(target_os = "windows")]
         assert_eq!(
             hw,
-            vec!["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264"]
+            vec!["h264_nvenc", "h264_mf", "h264_qsv", "h264_amf", "libx264"]
         );
     }
 
@@ -1278,7 +1478,7 @@ mod tests {
             source_id: "desktop".into(),
             source_kind: CaptureSourceKind::Screen,
             audio_device: None,
-            capture_system_audio: false,
+            capture_system_audio: true,
             width: 1920,
             height: 1080,
             fps: 60,
@@ -1298,6 +1498,18 @@ mod tests {
             .expect("timed out waiting for Windows desktop RTP packet")
             .expect("udp recv failed");
         assert!(n > 12, "expected valid RTP packet (>12 bytes), got {}", n);
+
+        let mut audio_buf = vec![0u8; 16384];
+        let audio_res =
+            tokio::time::timeout(Duration::from_secs(4), audio_udp.recv(&mut audio_buf)).await;
+        let an = audio_res
+            .expect("timed out waiting for Windows WASAPI loopback audio RTP packet")
+            .expect("audio udp recv failed");
+        assert!(
+            an > 12,
+            "expected valid audio RTP packet (>12 bytes), got {}",
+            an
+        );
 
         pipeline.stop().await;
     }

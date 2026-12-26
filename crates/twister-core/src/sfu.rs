@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
@@ -26,6 +27,7 @@ use webrtc::rtp::packet::Packet as RtpPacket;
 use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
+use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::{TrackLocal, TrackLocalWriter};
 use webrtc::util::Unmarshal;
@@ -87,6 +89,36 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn video_rtcp_feedback() -> Vec<RTCPFeedback> {
+    vec![
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "pli".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "ccm".to_owned(),
+            parameter: "fir".to_owned(),
+        },
+    ]
+}
+
+fn bind_loopback_udp(recv_buf_bytes: usize) -> Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .context("failed to create local RTP UDP socket")?;
+    let _ = sock.set_recv_buffer_size(recv_buf_bytes);
+    sock.set_nonblocking(true)
+        .context("failed to set local RTP UDP socket nonblocking")?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    sock.bind(&addr.into())
+        .context("failed to bind local RTP UDP socket")?;
+    let std_udp: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_udp).context("failed to convert local RTP UDP socket to tokio")
+}
+
 impl SfuEngine {
     pub async fn new() -> Result<Arc<Self>> {
         let api = Arc::new(build_webrtc_api()?);
@@ -99,7 +131,7 @@ impl SfuEngine {
                 sdp_fmtp_line:
                     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
                         .to_owned(),
-                rtcp_feedback: vec![],
+                rtcp_feedback: video_rtcp_feedback(),
             },
             "video".to_owned(),
             "twister-stream".to_owned(),
@@ -117,11 +149,10 @@ impl SfuEngine {
             "twister-stream".to_owned(),
         ));
 
-        let video_udp = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
+        // Use a 4 MB receive buffer for video so 1080p60/4K IDR keyframe bursts never drop on Windows
+        let video_udp = bind_loopback_udp(4 * 1024 * 1024)
             .context("failed to bind local RTP video UDP socket")?;
-        let audio_udp = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
+        let audio_udp = bind_loopback_udp(512 * 1024)
             .context("failed to bind local RTP audio UDP socket")?;
 
         let local_rtp_video_port = video_udp.local_addr()?.port();
@@ -166,9 +197,7 @@ impl SfuEngine {
                                 }
                             }
                             if let Err(err) = vt.write_rtp(&pkt).await {
-                                if err.to_string().contains("closed") {
-                                    break;
-                                }
+                                debug!(error = %err, "video track write_rtp transient error");
                             }
                         }
                     }
@@ -201,9 +230,7 @@ impl SfuEngine {
                                 }
                             }
                             if let Err(err) = at.write_rtp(&pkt).await {
-                                if err.to_string().contains("closed") {
-                                    break;
-                                }
+                                debug!(error = %err, "audio track write_rtp transient error");
                             }
                         }
                     }
@@ -652,7 +679,7 @@ fn build_webrtc_api() -> Result<API> {
                 sdp_fmtp_line:
                     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
                         .to_owned(),
-                rtcp_feedback: vec![],
+                rtcp_feedback: video_rtcp_feedback(),
             },
             payload_type: 96,
             ..Default::default()
